@@ -283,6 +283,60 @@ func TestCheckoutIdentityAndBranch(t *testing.T) {
 	}
 }
 
+func TestReviewRejectsBranchSwitchDuringProbe(t *testing.T) {
+	repo := testRepo(t)
+	r := testRun(t, repo, 1)
+	task := reserveTask(t, r.ID, "worker", repo)
+	reportTask(t, r.ID, task.ID)
+	testGit(t, repo, "switch", "-c", "other")
+	testGit(t, repo, "commit", "--allow-empty", "-m", "other branch change")
+	other := testGit(t, repo, "rev-parse", "HEAD")
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := t.TempDir()
+	script := `#!/bin/sh
+if [ "$1" = symbolic-ref ]; then
+    ref=$("$KORY_RUNS_TEST_GIT" "$@") || exit "$?"
+    if [ "$ref" = refs/heads/main ]; then
+        "$KORY_RUNS_TEST_GIT" switch other >&2 || exit "$?"
+    fi
+    printf '%s\n' "$ref"
+else
+    exec "$KORY_RUNS_TEST_GIT" "$@"
+fi
+`
+	if err := os.WriteFile(filepath.Join(wrapper, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, revision := range []struct{ name, hash string }{
+		{"new branch revision", other},
+		{"original branch revision", task.Start},
+	} {
+		testGit(t, repo, "switch", "main")
+		t.Run(revision.name, func(t *testing.T) {
+			t.Setenv("KORY_RUNS_TEST_GIT", realGit)
+			t.Setenv("PATH", wrapper+string(os.PathListSeparator)+os.Getenv("PATH"))
+			_, err := Update(r.ID, func(r *Run) error { return r.Review(task.ID, revision.hash) })
+			if err == nil || !strings.Contains(err.Error(), "HEAD changed") {
+				t.Errorf("expected review to reject the branch switch, got %v", err)
+			}
+		})
+		if got := testGit(t, repo, "symbolic-ref", "--short", "HEAD"); got != "other" {
+			t.Fatalf("fixture did not switch branches: HEAD points to %q", got)
+		}
+		snapshot, err := Load(r.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := snapshot.Tasks[task.ID]; got.State != "reported" || got.Reviewed != "" {
+			t.Fatalf("branch switch published a review: %+v", got)
+		}
+	}
+}
+
 func TestInterruptedUpdateHelper(t *testing.T) {
 	run := os.Getenv("KORY_RUNS_INTERRUPT_ID")
 	if run == "" {

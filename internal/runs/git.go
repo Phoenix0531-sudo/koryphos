@@ -62,9 +62,18 @@ func readCheckout(dir string) (checkout, error) {
 	if !ok || branch == "" {
 		return checkout{}, fmt.Errorf("%w: HEAD in %q is not a local branch", errInvalidCheckout, root)
 	}
-	head, err := git(root, "rev-parse", "--verify", "HEAD^{commit}")
+	// Read the exact branch ref so a checkout switch cannot substitute the
+	// other branch's revision between the two probes.
+	head, err := git(root, "show-ref", "--verify", "--hash", ref)
 	if err != nil {
 		return checkout{}, err
+	}
+	currentRef, err := git(root, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return checkout{}, err
+	}
+	if currentRef != ref {
+		return checkout{}, fmt.Errorf("HEAD changed in %q from %q to %q during Git probe", root, ref, currentRef)
 	}
 	return checkout{root: root, common: common, branch: branch, head: head}, nil
 }
