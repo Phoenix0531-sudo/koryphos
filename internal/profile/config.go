@@ -142,7 +142,7 @@ func readConfigs(root string) (config, config, error) {
 	if err != nil || root == "" {
 		return user, config{}, err
 	}
-	project, err := readConfig(filepath.Join(root, ".koryphos.toml"), true)
+	project, err := readConfig(pathUnder(root, ".koryphos.toml"), true)
 	return user, project, err
 }
 
@@ -153,12 +153,12 @@ func readUserConfig() (config, error) {
 		if err != nil {
 			return config{}, err
 		}
-		dir = filepath.Join(home, ".config")
+		dir = pathUnder(home, ".config")
 	}
 	if !filepath.IsAbs(dir) {
 		return config{}, fmt.Errorf("XDG_CONFIG_HOME must be absolute")
 	}
-	return readConfig(filepath.Join(dir, "koryphos", "config.toml"), false)
+	return readConfig(pathUnder(dir, "koryphos/config.toml"), false)
 }
 
 func readConfig(path string, project bool) (config, error) {

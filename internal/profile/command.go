@@ -3,6 +3,7 @@ package profile
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -203,11 +204,20 @@ func launchPath(name, path string) (string, error) {
 	if path == "" || strings.ContainsFunc(path, unicode.IsControl) {
 		return "", fmt.Errorf("invalid %s path", name)
 	}
-	absolute, err := filepath.Abs(path)
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	cwd, err := os.Getwd()
 	if err != nil {
 		return "", fmt.Errorf("resolve %s path: %w", name, err)
 	}
-	return absolute, nil
+	return pathUnder(cwd, path), nil
+}
+
+// Keep parent components so filesystem resolution can follow symlinks first.
+func pathUnder(dir, path string) string {
+	const separator = string(os.PathSeparator)
+	return strings.TrimSuffix(dir, separator) + separator + path
 }
 
 var modelOption = regexp.MustCompile(`(?m)^[ \t]*(?:-[A-Za-z0-9],?[ \t]+)?--model(?:[ \t=]|$)`)

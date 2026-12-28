@@ -226,6 +226,41 @@ func TestCommandCodex(t *testing.T) {
 	}
 }
 
+func TestProfilePathsPreserveSymlinkParents(t *testing.T) {
+	testConfig(t)
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	child := filepath.Join(repo, "child")
+	if err := os.MkdirAll(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(child, filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	codex := filepath.Join(bin, "codex")
+	writeFile(t, codex, "#!/bin/sh\nexit 99\n", 0700)
+	writeFile(t, filepath.Join(repo, ".koryphos.toml"), "[profiles.project]", 0600)
+	writeFile(t, filepath.Join(repo, "koryphos", "config.toml"), "[profiles.user]", 0600)
+	dir := base + "/link/.."
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Chdir(base)
+
+	report := dir + "/report.md"
+	want := []string{codex, "exec", "-o", report, "--no-subagents", "-C", dir, "--approve-for-me", "--"}
+	for _, root := range []string{dir, "link/.."} {
+		got, err := Command(Settings{Mode: "exec"}, root, root+"/report.md")
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("Command for %q = %v, %v; want %v", root, got, err, want)
+		}
+		names, err := List(root)
+		if want := []string{"default", "project", "user"}; err != nil || !reflect.DeepEqual(names, want) {
+			t.Errorf("List for %q = %v, %v; want %v", root, names, err, want)
+		}
+	}
+}
+
 func TestCommandClaude(t *testing.T) {
 	dir := t.TempDir()
 	bin := t.TempDir()
