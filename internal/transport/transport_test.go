@@ -268,16 +268,16 @@ func TestSendAndWaitWithPendingTimeout(t *testing.T) {
 	useFake(t,
 		list(listRow("done")), show(true, "running", ""),
 		fakeStep{
-			Args:  []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "30s"},
+			Args:  []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "30000ms"},
 			Stdin: prompt, Exit: 124, Stdout: `{"timed_out":true}`,
 		},
 		list(listRow("working")), show(true, "running", ""),
 		fakeStep{
-			Args: []string{"--json", "terminal", id, "wait", "--until", "idle", "--timeout", "3s"},
+			Args: []string{"--json", "terminal", id, "wait", "--until", "idle", "--timeout", "3000ms"},
 			Exit: 124,
 		},
 		list(listRow("working")), show(true, "running", ""),
-		fakeStep{Args: []string{"--json", "terminal", id, "wait", "--until", "idle", "--timeout", "3s"}},
+		fakeStep{Args: []string{"--json", "terminal", id, "wait", "--until", "idle", "--timeout", "3000ms"}},
 		list(listRow("done")), show(true, "running", ""),
 	)
 	got, err := Send(worker(), prompt, 0)
@@ -300,7 +300,7 @@ func TestSendAndWaitWithPendingTimeout(t *testing.T) {
 
 func TestSendRefreshesReply(t *testing.T) {
 	useFake(t, list(strings.Replace(listRow("idle"), "latest", "older", 1)), show(true, "running", ""),
-		fakeStep{Args: []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "2s"}, Stdin: "prompt", Stdout: fmt.Sprintf(`{"sent":true,"terminal":%q}`, id)},
+		fakeStep{Args: []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "2000ms"}, Stdin: "prompt", Stdout: fmt.Sprintf(`{"sent":true,"terminal":%q}`, id)},
 		list(listRow("done")), show(true, "running", ""))
 	got, err := Send(worker(), "prompt", 2*time.Second)
 	if err != nil || got.Status != "idle" || got.Reply != "latest" {
@@ -311,7 +311,7 @@ func TestSendRefreshesReply(t *testing.T) {
 func TestSendReportsDialogRaisedAfterPreflight(t *testing.T) {
 	useFake(t, list(listRow("idle")), show(true, "running", ""),
 		fakeStep{
-			Args:   []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "30s"},
+			Args:   []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "30000ms"},
 			Stdin:  "first message",
 			Exit:   1,
 			Stderr: `{"code":"agent.waiting_for_input"}`,
@@ -374,11 +374,20 @@ func TestSendReceipt(t *testing.T) {
 		ok       bool
 	}{{id, 124, true}, {"term_wrong", 0, false}, {"term_wrong", 124, false}} {
 		useFake(t, list(listRow("idle")), show(true, "running", ""), fakeStep{
-			Args: []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "1s"}, Stdin: "prompt", Exit: tc.exit,
+			Args: []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "1000ms"}, Stdin: "prompt", Exit: tc.exit,
 			Stdout: fmt.Sprintf(`{"sent":true,"timed_out":true,"terminal":%q,"status":"working"}`, tc.terminal)})
 		got, err := Send(worker(), "prompt", time.Second)
 		if (err == nil) != tc.ok || tc.ok && got.Status != "working" {
 			t.Fatalf("receipt %+v returned %+v %v", tc, got, err)
 		}
+	}
+}
+
+func TestMinuteWait(t *testing.T) {
+	useFake(t, list(listRow("working")), show(true, "running", ""),
+		fakeStep{Args: []string{"--json", "terminal", id, "wait", "--until", "idle", "--timeout", "60000ms"}},
+		list(listRow("idle")), show(true, "running", ""))
+	if _, err := Wait(worker(), time.Minute); err != nil {
+		t.Fatal(err)
 	}
 }

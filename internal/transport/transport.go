@@ -302,7 +302,7 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	if t.Status != "idle" {
 		return t, fmt.Errorf("cannot send to cmux terminal %q in state %s", t.ID, t.Status)
 	}
-	out, err := c.json(timeout, text, "terminal", t.ID, "send", "--text", "-", "--wait", "idle", "--timeout", timeout.String())
+	out, err := c.json(timeout, text, "terminal", t.ID, "send", "--text", "-", "--wait", "idle", "--timeout", durationArg(timeout))
 	var receipt struct {
 		Terminal, Status string
 		Sent             bool
@@ -347,7 +347,7 @@ func Wait(t Terminal, timeout time.Duration) (Terminal, error) {
 	if err != nil || t.Status == "blocked" || t.Status == "exited" {
 		return t, err
 	}
-	_, err = c.json(timeout, "", "terminal", t.ID, "wait", "--until", "idle", "--timeout", timeout.String())
+	_, err = c.json(timeout, "", "terminal", t.ID, "wait", "--until", "idle", "--timeout", durationArg(timeout))
 	if commandExit(err, 124) {
 		if t.Status == "idle" {
 			t.Status = "unknown"
@@ -382,6 +382,11 @@ func Read(t Terminal) (string, error) {
 		return "", errors.New("cmux screen response has no text field")
 	}
 	return *screen.Text, nil
+}
+
+// Nightly accepts one unit, unlike time.Duration.String (for example 1m0s).
+func durationArg(timeout time.Duration) string {
+	return fmt.Sprintf("%dms", 1+(timeout-1)/time.Millisecond)
 }
 
 func waitDuration(timeout time.Duration) (time.Duration, error) {
