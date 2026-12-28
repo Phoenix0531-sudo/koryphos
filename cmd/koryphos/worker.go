@@ -111,19 +111,17 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 }
 
 func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Task, error) {
-	var previous *runs.Task
-	var confirmed terminalRecord
+	previous, err := loadTask(runID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	record, err := recordedTerminal(previous)
+	if err != nil {
+		return nil, err
+	}
 	if confirmStopped {
-		task, err := loadTask(runID, taskID)
-		if err != nil {
-			return nil, err
-		}
-		record, err := recordedTerminal(task)
-		if err != nil {
-			return nil, err
-		}
-		if record.Dispatch != sending {
-			return nil, errors.New("-confirm-stopped requires an unconfirmed submission")
+		if record.Dispatch != sending && (record.Dispatch != stopped || record.Status != "exited") {
+			return nil, errors.New("-confirm-stopped requires an unconfirmed submission or a recorded stop")
 		}
 		if record.Status != "exited" {
 			observed, err := c.terminal.inspect(record.Terminal)
@@ -136,29 +134,37 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 			record.Terminal = observed
 		}
 		record.Dispatch = stopped
-		previous, confirmed = task, record
+	} else {
+		switch {
+		case record.Dispatch == sending:
+			return nil, errors.New("brief submission is unconfirmed; verify terminal exit with -confirm-stopped")
+		case record.Status == "exited" && (previous.State == "failed" || previous.State == "reported"):
+			// A saved, verified exit remains valid after the terminal disappears.
+		case record.Dispatch == submitted:
+			observed, err := c.terminal.inspect(record.Terminal)
+			if err := verifyTerminal(record.Terminal, observed, err); err != nil {
+				return nil, err
+			}
+			if observed.Status != "idle" {
+				return nil, fmt.Errorf("cannot report task %q while terminal is %s", taskID, observed.Status)
+			}
+		default:
+			return nil, errors.New("report requires verified failure or an idle terminal with a submitted brief")
+		}
 	}
 
 	return updateTask(runID, taskID, func(task *runs.Task) error {
+		if !sameSnapshot(task, previous) {
+			return errors.New("worker changed while verifying report eligibility")
+		}
 		if confirmStopped {
-			if !sameSnapshot(task, previous) {
-				return errors.New("worker changed while verifying terminal exit")
-			}
-			if err := storeTerminal(task, confirmed); err != nil {
+			if err := storeTerminal(task, record); err != nil {
 				return err
 			}
 			if task.State == "stale" {
-				applyObservation(task, confirmed, nil)
+				applyObservation(task, record, nil)
 				task.Report = report
 				return nil
-			}
-		} else if len(task.Terminal) != 0 {
-			record, err := recordedTerminal(task)
-			if err != nil {
-				return err
-			}
-			if record.Dispatch == sending {
-				return errors.New("brief submission is unconfirmed; verify terminal exit with -confirm-stopped")
 			}
 		}
 		switch task.State {

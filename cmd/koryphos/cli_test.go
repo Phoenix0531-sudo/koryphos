@@ -143,7 +143,7 @@ func checkConcurrentSend(t *testing.T, timeout bool) {
 	f := fixture(t, 1)
 	other := filepath.Join(filepath.Dir(f.repo), "other")
 	f.git(t, "worktree", "add", "-b", "other", other)
-	terminal := transport.Terminal{ID: "terminal", Workspace: "workspace", Status: "starting"}
+	terminal := transport.Terminal{ID: "terminal", Workspace: "workspace", Status: "idle"}
 	f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
 		return terminal, nil
 	}
@@ -154,6 +154,9 @@ func checkConcurrentSend(t *testing.T, timeout bool) {
 	code, stdout, stderr := invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
 	if code != 124 || stdout != "" || !strings.Contains(stderr, "pending") {
 		t.Fatalf("readiness timeout = (%d, %q, %q)", code, stdout, stderr)
+	}
+	if code, _, _ := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief); code == 0 {
+		t.Error("plain report accepted a pending brief")
 	}
 
 	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
@@ -227,6 +230,18 @@ func checkConcurrentSend(t *testing.T, timeout bool) {
 		t.Fatalf("concurrent/recovering sends returned %d and %d", code, first)
 	}
 	if !timeout {
+		f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+			observed.Status = "working"
+			return observed, nil
+		}
+		if code, _, _ := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief); code == 0 {
+			t.Error("plain report accepted a working terminal with a saved idle record")
+		}
+		mustInvoke(t, f.terminal, "resume", "run")
+		f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+			observed.Status = "idle"
+			return observed, nil
+		}
 		mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief)
 		mustInvoke(t, f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief, "-tree", other)
 		return
@@ -271,6 +286,50 @@ func TestResumeInterruptedLaunch(t *testing.T) {
 	mustInvoke(t, f.terminal, "resume", "run")
 	if task := mustTask(t, "crashed"); task.State != "uncertain" || task.Blocker == "" {
 		t.Fatalf("unrecorded launch was not recovered: %+v", task)
+	}
+}
+
+func TestReportDuringUnresolvedLaunch(t *testing.T) {
+	f := fixture(t, 1)
+	other := filepath.Join(filepath.Dir(f.repo), "other")
+	f.git(t, "worktree", "add", "-b", "other", other)
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
+		close(entered)
+		<-release
+		return transport.Terminal{ID: "terminal", Status: "idle"}, nil
+	}
+	f.terminal.inspect, f.terminal.wait = echoTerminal, echoWait
+	f.terminal.send = func(observed transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return observed, nil
+	}
+	done := make(chan int, 1)
+	go func() {
+		code, _, _ := invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
+		done <- code
+	}()
+	defer func() {
+		close(release)
+		if code := <-done; code != 0 {
+			t.Errorf("paused worker start returned %d", code)
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not reach launch")
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	if task := mustTask(t, "task"); task.State != "uncertain" || len(task.Terminal) != 0 {
+		t.Fatalf("launch was resolved before the terminal returned: %+v", task)
+	}
+	if code, _, _ := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief); code == 0 {
+		t.Error("plain report accepted an unresolved launch")
+	}
+	replacement := f.terminal
+	replacement.start = blockedTestWorker
+	if code, _, stderr := invoke(replacement, "worker", "start", "run", "other", "-brief", f.brief, "-tree", other); code == 0 || !strings.Contains(stderr, "concurrency limit") {
+		t.Errorf("independent start during launch = (%d, %q)", code, stderr)
 	}
 }
 
@@ -355,8 +414,6 @@ func TestResumeDoesNotReopenFailedWorker(t *testing.T) {
 	if exited.State != "failed" {
 		t.Fatalf("worker did not fail after verified exit: %+v", exited)
 	}
-	f.terminal.start = blockedTestWorker
-	mustInvoke(t, f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief)
 	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
 		if observed.ID == "terminal" {
 			return transport.Terminal{}, errors.New("terminal is gone")
@@ -368,8 +425,9 @@ func TestResumeDoesNotReopenFailedWorker(t *testing.T) {
 	if task.State != "failed" || task.Blocker != exited.Blocker || !sameJSON(task.Terminal, exited.Terminal) {
 		t.Fatalf("missing terminal undid verified exit: %+v", task)
 	}
-	mustInvoke(t, f.terminal, "worker", "report", "run", "replacement", "-file", f.brief)
-	mustInvoke(t, f.terminal, "worker", "start", "run", "third", "-brief", f.brief)
+	f.terminal.start = blockedTestWorker
+	mustInvoke(t, f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief)
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief)
 }
 
 func idleTestWorker(string, string, string, string, string, []string) (transport.Terminal, error) {
@@ -474,11 +532,38 @@ func TestCmuxCommandFixture(t *testing.T) {
 			checkCmuxSendError(t, tc.code)
 		})
 	}
+	t.Run("preflight exit", func(t *testing.T) {
+		f := fixture(t, 1)
+		file := cmuxSendFixture(t, f, 1)
+		t.Setenv("KORY_CLI_TEST_PREFLIGHT", file)
+		code, stdout, stderr := invoke(systemTerminal, "worker", "start", "run", "task", "-brief", f.brief)
+		if code != 1 || stdout != "" || !strings.Contains(stderr, "state exited") {
+			t.Fatalf("preflight exit = (%d, %q, %q)", code, stdout, stderr)
+		}
+		if _, err := os.Stat(file + ".brief"); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("preflight exit reached cmux send: %v", err)
+		}
+		mustInvoke(t, systemTerminal, "resume", "run")
+		task := mustTask(t, "task")
+		record, err := recordedTerminal(task)
+		if err != nil || task.State != "failed" || record.Dispatch != stopped ||
+			record.Status != "exited" || record.Exit == nil || *record.Exit != 7 {
+			t.Errorf("resume lost preflight exit: %+v (%v)", record, err)
+		}
+		other := filepath.Join(filepath.Dir(f.repo), "other")
+		f.git(t, "worktree", "add", "-b", "other", other)
+		replacement := f.terminal
+		replacement.start = blockedTestWorker
+		if code, _, stderr := invoke(replacement, "worker", "start", "run", "replacement", "-brief", f.brief, "-tree", other); code != 0 {
+			t.Errorf("preflight exit kept the slot: (%d, %q)", code, stderr)
+		}
+		mustInvoke(t, systemTerminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+		mustInvoke(t, systemTerminal, "worker", "report", "run", "task", "-file", f.brief)
+	})
 }
 
-func checkCmuxSendError(t *testing.T, wantCode int) {
+func cmuxSendFixture(t *testing.T, f testFixture, sendCode int) string {
 	t.Helper()
-	f := fixture(t, 3)
 	file := filepath.Join(filepath.Dir(f.brief), "cmux-fixture")
 	const fake = `#!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -492,13 +577,32 @@ case "$2 $3" in
 		printf '{"terminal_id":"term_fixture","tab_id":"tab_fixture","pane_id":"pane_fixture","workspace_id":"workspace_fixture","state":"ready"}\n'
 		;;
 	'terminal list')
+		if [ -n "$KORY_CLI_TEST_PREFLIGHT" ] && [ -f "$KORY_CLI_TEST_PREFLIGHT.gone" ]; then
+			printf '[]\n'
+			exit 0
+		fi
 		name=$(/bin/cat "$KORY_CLI_TEST_NAME")
 		printf '[{"terminal":"term_fixture","tab_id":"tab_fixture","pane_id":"pane_fixture","workspace_id":"workspace_fixture","name":"%s","harness":"codex","status":"idle"}]\n' "$name"
 		;;
 	'terminal term_fixture')
 		case "$4" in
-			show) printf '{"id":"term_fixture","tab_id":"tab_fixture","running":true}\n' ;;
-			wait) exit 0 ;;
+			show)
+				if [ -n "$KORY_CLI_TEST_PREFLIGHT" ] && [ -f "$KORY_CLI_TEST_PREFLIGHT.wait" ]; then
+					if [ -f "$KORY_CLI_TEST_PREFLIGHT.ready" ]; then
+						: > "$KORY_CLI_TEST_PREFLIGHT.gone"
+						printf '{"id":"term_fixture","tab_id":"tab_fixture","running":false,"exit_status":7}\n'
+						exit 0
+					fi
+					: > "$KORY_CLI_TEST_PREFLIGHT.ready"
+				fi
+				printf '{"id":"term_fixture","tab_id":"tab_fixture","running":true}\n'
+				;;
+			wait)
+				if [ -n "$KORY_CLI_TEST_PREFLIGHT" ]; then
+					: > "$KORY_CLI_TEST_PREFLIGHT.wait"
+				fi
+				exit 0
+				;;
 			send)
 				/bin/cat >> "$KORY_CLI_TEST_SUBMISSION"
 				if [ "$KORY_CLI_TEST_EXIT" = 1 ]; then
@@ -518,7 +622,15 @@ esac
 	t.Setenv("CMUX_TUI_CLI", file)
 	t.Setenv("KORY_CLI_TEST_NAME", file+".name")
 	t.Setenv("KORY_CLI_TEST_SUBMISSION", file+".brief")
-	t.Setenv("KORY_CLI_TEST_EXIT", strconv.Itoa(wantCode))
+	t.Setenv("KORY_CLI_TEST_EXIT", strconv.Itoa(sendCode))
+	t.Setenv("KORY_CLI_TEST_PREFLIGHT", "")
+	return file
+}
+
+func checkCmuxSendError(t *testing.T, wantCode int) {
+	t.Helper()
+	f := fixture(t, 3)
+	file := cmuxSendFixture(t, f, wantCode)
 	mustInvoke(t, systemTerminal, "doctor")
 	code, stdout, stderr := invoke(systemTerminal, "worker", "start", "run", "task", "-brief", f.brief)
 	wantError := "pending"
