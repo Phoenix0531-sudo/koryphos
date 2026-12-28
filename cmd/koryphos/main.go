@@ -31,6 +31,8 @@ koryphos worker review RUN TASK -revision SHA
 Worker start accepts invocation settings -harness, -model, -effort, -speed,
 -account, -sandbox, -skill, -workflow, -mode, -placement, -native-profile
 and -concurrency. Prefix any of these with -worker- for a worker override.
+Use init to create .koryphos.toml. User profiles live in $XDG_CONFIG_HOME/koryphos/config.toml
+(default ~/.config/koryphos/config.toml). Use -dry-run to inspect launch settings.
 After an unconfirmed send, report -confirm-stopped requires a verified terminal exit.`
 
 func main() {
@@ -77,9 +79,15 @@ func (c cli) command(args []string) (any, error) {
 	case "doctor":
 		if len(args) == 1 {
 			evidence, err := c.terminal.doctor()
+			available := map[string]bool{}
+			for _, name := range []string{"git", "codex", "claude", "opencode"} {
+				path, lookupErr := exec.LookPath(name)
+				available[name] = lookupErr == nil && filepath.IsAbs(path)
+			}
 			return struct {
-				Transport string `json:"transport"`
-			}{evidence}, err
+				Transport string          `json:"transport"`
+				Available map[string]bool `json:"available"`
+			}{evidence, available}, err
 		}
 	case "init", "profiles":
 		if (args[0] == "init" && len(args) == 1) ||

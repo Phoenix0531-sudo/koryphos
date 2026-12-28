@@ -41,7 +41,7 @@ sandbox = "workspace-write"
 
 # Accounts and their absolute CODEX_HOME paths belong in the user config.
 # [accounts]
-# work = "/Users/example/.codex-work"
+# team = "/absolute/path/to/codex-home"
 `
 
 type config struct {
