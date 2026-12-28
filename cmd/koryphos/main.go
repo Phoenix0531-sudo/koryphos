@@ -1,0 +1,205 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/curedbylethe/koryphos/internal/profile"
+	"github.com/curedbylethe/koryphos/internal/runs"
+)
+
+const usage = `koryphos help | version | doctor | init
+koryphos profiles list
+koryphos skill install DIR
+koryphos run create RUN [-limit N]
+koryphos status RUN
+koryphos resume RUN
+koryphos worker start RUN TASK -brief FILE [-tree DIR -profile NAME -after a,b -pane current -dry-run]
+koryphos worker send RUN TASK -brief FILE
+koryphos worker wait RUN TASK [-timeout 30s]
+koryphos worker inspect RUN TASK
+koryphos worker report RUN TASK -file FILE
+koryphos worker review RUN TASK -revision SHA
+
+Worker start accepts invocation settings -harness, -model, -effort, -speed,
+-account, -sandbox, -skill, -workflow, -mode, -placement, -native-profile
+and -concurrency. Prefix any of these with -worker- for a worker override.`
+
+func main() {
+	os.Exit(execute(os.Args[1:], os.Stdout, os.Stderr, systemTerminal))
+}
+
+func execute(args []string, stdout, stderr io.Writer, terminal terminalAPI) int {
+	value, err := (cli{terminal: terminal}).command(args)
+	if err == nil {
+		err = json.NewEncoder(stdout).Encode(value)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		var timeout pendingTimeout
+		if errors.As(err, &timeout) {
+			return 124
+		}
+		return 1
+	}
+	return 0
+}
+
+type cli struct {
+	terminal terminalAPI
+}
+
+func (c cli) command(args []string) (any, error) {
+	if len(args) == 0 {
+		return nil, errors.New("missing command, see koryphos help")
+	}
+	switch args[0] {
+	case "help", "-h", "--help":
+		if len(args) == 1 {
+			return struct {
+				Usage string `json:"usage"`
+			}{usage}, nil
+		}
+	case "version", "--version":
+		if len(args) == 1 {
+			return struct {
+				Version string `json:"version"`
+			}{version}, nil
+		}
+	case "doctor":
+		if len(args) == 1 {
+			evidence, err := c.terminal.doctor()
+			return struct {
+				Transport string `json:"transport"`
+			}{evidence}, err
+		}
+	case "init", "profiles":
+		if (args[0] == "init" && len(args) == 1) ||
+			(args[0] == "profiles" && len(args) == 2 && args[1] == "list") {
+			root, err := gitRoot(".")
+			if err != nil {
+				return nil, err
+			}
+			if args[0] == "init" {
+				return initProject(root)
+			}
+			names, err := profile.List(root)
+			if names == nil {
+				names = []string{}
+			}
+			return names, err
+		}
+	case "skill":
+		if len(args) == 3 && args[1] == "install" && positional(args[2]) {
+			return pathResult{args[2]}, installSkill(args[2])
+		}
+	case "run":
+		if len(args) >= 3 && args[1] == "create" && positional(args[2]) {
+			return createRun(args[2], args[3:])
+		}
+	case "status", "resume":
+		if len(args) == 2 && positional(args[1]) {
+			if args[0] == "resume" {
+				return c.resume(args[1])
+			}
+			return runs.Load(args[1])
+		}
+	case "worker":
+		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {
+			return c.worker(args[1], args[2], args[3], args[4:])
+		}
+	}
+	return nil, errors.New("invalid command or positionals, see koryphos help")
+}
+
+func positional(value string) bool {
+	return value != "" && !strings.HasPrefix(value, "-")
+}
+
+func flags(name string) *flag.FlagSet {
+	set := flag.NewFlagSet(name, flag.ContinueOnError)
+	set.SetOutput(io.Discard)
+	return set
+}
+
+func parse(set *flag.FlagSet, args []string) error {
+	if err := set.Parse(args); err != nil {
+		return fmt.Errorf("%s: %w", set.Name(), err)
+	}
+	if set.NArg() != 0 {
+		return fmt.Errorf("%s: unexpected argument %q", set.Name(), set.Arg(0))
+	}
+	return nil
+}
+
+func gitRoot(dir string) (string, error) {
+	return gitPath(dir, "--show-toplevel")
+}
+
+func gitCommon(dir string) (string, error) {
+	return gitPath(dir, "--path-format=absolute", "--git-common-dir")
+}
+
+func gitPath(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"rev-parse"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = []string{}
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "GIT_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("resolve Git path for %q: %w", dir, err)
+	}
+	path := strings.TrimSuffix(string(out), "\n")
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("invalid Git path for %q", dir)
+	}
+	return filepath.EvalSymlinks(path)
+}
+
+type pathResult struct {
+	Path string `json:"path"`
+}
+
+func initProject(root string) (pathResult, error) {
+	path := filepath.Join(root, ".koryphos.toml")
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return pathResult{}, err
+	}
+	_, writeErr := io.WriteString(f, profile.Example)
+	return pathResult{path}, errors.Join(writeErr, f.Close())
+}
+
+func createRun(id string, args []string) (*runs.Run, error) {
+	set := flags("run create")
+	limit := set.Int("limit", 0, "maximum concurrent workers")
+	if err := parse(set, args); err != nil {
+		return nil, err
+	}
+	root, err := gitRoot(".")
+	if err != nil {
+		return nil, err
+	}
+	if set.NFlag() == 0 {
+		settings, err := profile.Resolve(root, "default", profile.Settings{}, profile.Settings{})
+		if err != nil {
+			return nil, err
+		}
+		*limit = settings.Concurrency
+	}
+	if *limit < 1 {
+		return nil, errors.New("run limit must be positive")
+	}
+	return runs.Create(id, root, *limit)
+}

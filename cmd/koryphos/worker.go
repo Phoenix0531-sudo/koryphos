@@ -1,0 +1,305 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/curedbylethe/koryphos/internal/profile"
+	"github.com/curedbylethe/koryphos/internal/runs"
+)
+
+const sendTimeout = 15 * time.Second
+
+var paneID = regexp.MustCompile(`^pane_[[:alnum:]_-]+$`)
+
+func workerName(runID, taskID string) string {
+	sum := sha256.Sum256([]byte(runID + "\x00" + taskID))
+	return fmt.Sprintf("kory-%x", sum[:12])
+}
+
+func resolvePane(pane string) (string, error) {
+	if pane == "current" {
+		pane = os.Getenv("CMUX_PANE_ID")
+	}
+	if !paneID.MatchString(pane) {
+		return "", errors.New("pass -pane pane_ID or set CMUX_PANE_ID for -pane current")
+	}
+	return pane, nil
+}
+
+func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
+	if action == "start" {
+		return c.start(runID, taskID, args)
+	}
+	set := flags("worker " + action)
+	switch action {
+	case "send":
+		file := set.String("brief", "", "original brief file")
+		if err := parse(set, args); err != nil {
+			return nil, err
+		}
+		brief, err := readInput("brief", *file)
+		if err != nil {
+			return nil, err
+		}
+		task, err := loadTask(runID, taskID)
+		if err != nil {
+			return nil, err
+		}
+		var settings profile.Settings
+		if err := json.Unmarshal(task.Config, &settings); err != nil {
+			return nil, fmt.Errorf("read recorded worker settings: %w", err)
+		}
+		return c.dispatch(runID, task, prepareBrief(settings, brief))
+	case "wait":
+		timeout := set.Duration("timeout", 30*time.Second, "maximum wait")
+		if err := parse(set, args); err != nil {
+			return nil, err
+		}
+		if *timeout <= 0 {
+			return nil, errors.New("wait timeout must be positive")
+		}
+		return c.wait(runID, taskID, *timeout)
+	case "inspect":
+		if err := parse(set, args); err != nil {
+			return nil, err
+		}
+		return c.inspect(runID, taskID)
+	case "report":
+		file := set.String("file", "", "report file")
+		if err := parse(set, args); err != nil {
+			return nil, err
+		}
+		report, err := readInput("file", *file)
+		if err != nil {
+			return nil, err
+		}
+		return updateTask(runID, taskID, func(task *runs.Task) error {
+			switch task.State {
+			case "active", "blocked", "uncertain", "failed", "reported":
+				task.Report, task.State, task.Blocker = report, "reported", ""
+				return nil
+			default:
+				return fmt.Errorf("cannot report task %q in state %s", taskID, task.State)
+			}
+		})
+	case "review":
+		revision := set.String("revision", "", "reviewed Git revision")
+		if err := parse(set, args); err != nil {
+			return nil, err
+		}
+		if *revision == "" {
+			return nil, errors.New("-revision is required")
+		}
+		if _, err := refreshGit(runID); err != nil {
+			return nil, err
+		}
+		run, err := runs.Update(runID, func(run *runs.Run) error {
+			task := run.Tasks[taskID]
+			if task == nil || task.State != "reported" || strings.TrimSpace(task.Report) == "" {
+				return fmt.Errorf("task %q requires an explicit report before review", taskID)
+			}
+			return run.Review(taskID, *revision)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return run.Tasks[taskID], nil
+	default:
+		return nil, fmt.Errorf("unknown worker command %q", action)
+	}
+}
+
+func (c cli) start(runID, taskID string, args []string) (any, error) {
+	set := flags("worker start")
+	file := set.String("brief", "", "worker brief file")
+	tree := set.String("tree", "", "worker Git worktree")
+	name := set.String("profile", "default", "profile name")
+	after := set.String("after", "", "comma-separated dependencies")
+	pane := set.String("pane", "current", "manager pane")
+	dryRun := set.Bool("dry-run", false, "validate without launching")
+	var invocation, worker profile.Settings
+	settingsFlags(set, "", &invocation)
+	settingsFlags(set, "worker-", &worker)
+	if err := parse(set, args); err != nil {
+		return nil, err
+	}
+	if invocation.Mode == "exec" || worker.Mode == "exec" {
+		return nil, errors.New("exec mode is unavailable in v0.1.0")
+	}
+	brief, err := readInput("brief", *file)
+	if err != nil {
+		return nil, err
+	}
+	var deps []string
+	if *after != "" {
+		deps = strings.Split(*after, ",")
+		for i, dep := range deps {
+			deps[i] = strings.TrimSpace(dep)
+			if deps[i] == "" {
+				return nil, errors.New("-after requires nonempty task IDs")
+			}
+		}
+	}
+	run, err := runs.Load(runID)
+	if err != nil {
+		return nil, err
+	}
+	if *tree == "" {
+		*tree = "."
+	}
+	worktree, err := gitRoot(*tree)
+	if err != nil {
+		return nil, err
+	}
+	common, err := gitCommon(worktree)
+	if err != nil {
+		return nil, err
+	}
+	if common != run.Repo {
+		return nil, errors.New("worker tree belongs to a different Git repository")
+	}
+	project := worktree
+	if manager, err := gitRoot("."); err == nil && manager != worktree {
+		if managerCommon, err := gitCommon(manager); err == nil && managerCommon == run.Repo {
+			project = manager
+		}
+	}
+	settings, err := profile.Resolve(project, *name, invocation, worker)
+	if err != nil {
+		if *dryRun {
+			return nil, errors.New("dry run could not resolve worker settings")
+		}
+		return nil, err
+	}
+	if settings.Mode != "interactive" {
+		return nil, errors.New("v0.1.0 requires interactive mode")
+	}
+	if settings.Harness != "codex" {
+		return nil, errors.New("v0.1.0 cmux transport requires the Codex harness")
+	}
+	argv, err := profile.Command(settings, worktree, "")
+	if err != nil {
+		if *dryRun {
+			return nil, errors.New("dry run could not construct worker command")
+		}
+		return nil, err
+	}
+	if *dryRun {
+		return struct {
+			DryRun  bool   `json:"dry_run"`
+			Harness string `json:"harness"`
+			Mode    string `json:"mode"`
+		}{true, settings.Harness, settings.Mode}, nil
+	}
+
+	targetPane, err := resolvePane(*pane)
+	if err != nil {
+		return nil, err
+	}
+	brief = prepareBrief(settings, brief)
+	config, err := json.Marshal(settings)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := refreshGit(runID); err != nil {
+		return nil, err
+	}
+	if _, err := runs.Update(runID, func(run *runs.Run) error {
+		return run.Reserve(taskID, worktree, brief, deps, config)
+	}); err != nil {
+		return nil, err
+	}
+	terminal, launchErr := c.terminal.start(workerName(runID, taskID), targetPane, settings.Placement, worktree, settings.Harness, argv)
+	task, err := recordLaunch(runID, taskID, terminal, launchErr)
+	if launchErr != nil {
+		return nil, errors.Join(fmt.Errorf("launch worker: %w", launchErr), err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if task.State == "blocked" || task.State == "failed" {
+		return task, nil
+	}
+	return c.dispatch(runID, task, brief)
+}
+
+func settingsFlags(set *flag.FlagSet, prefix string, s *profile.Settings) {
+	set.StringVar(&s.Harness, prefix+"harness", "", "worker harness")
+	set.StringVar(&s.Model, prefix+"model", "", "model")
+	set.StringVar(&s.Effort, prefix+"effort", "", "model reasoning effort")
+	set.StringVar(&s.Speed, prefix+"speed", "", "service tier")
+	set.StringVar(&s.Account, prefix+"account", "", "account alias")
+	set.StringVar(&s.Sandbox, prefix+"sandbox", "", "harness sandbox")
+	set.StringVar(&s.Skill, prefix+"skill", "", "skill identifier")
+	set.StringVar(&s.Workflow, prefix+"workflow", "", "workflow identifier")
+	set.StringVar(&s.Mode, prefix+"mode", "", "launch mode")
+	set.StringVar(&s.Placement, prefix+"placement", "", "terminal placement")
+	set.StringVar(&s.NativeProfile, prefix+"native-profile", "", "harness profile")
+	set.IntVar(&s.Concurrency, prefix+"concurrency", 0, "profile concurrency")
+}
+
+func prepareBrief(settings profile.Settings, brief string) string {
+	var prefix string
+	if settings.Skill != "" {
+		prefix += "Use the " + settings.Skill + " skill.\n"
+	}
+	if settings.Workflow != "" {
+		prefix += "Follow the " + settings.Workflow + " workflow.\n"
+	}
+	if prefix == "" {
+		return brief
+	}
+	return prefix + "\n" + brief
+}
+
+func readInput(flagName, file string) (string, error) {
+	if file == "" {
+		return "", fmt.Errorf("-%s is required", flagName)
+	}
+	content, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(string(content)) == "" {
+		return "", fmt.Errorf("-%s requires nonempty content", flagName)
+	}
+	return string(content), nil
+}
+
+func refreshGit(runID string) (*runs.Run, error) {
+	return runs.Update(runID, (*runs.Run).Reconcile)
+}
+
+func loadTask(runID, taskID string) (*runs.Task, error) {
+	run, err := runs.Load(runID)
+	if err != nil {
+		return nil, err
+	}
+	task := run.Tasks[taskID]
+	if task == nil {
+		return nil, fmt.Errorf("unknown task %q in run %q", taskID, runID)
+	}
+	return task, nil
+}
+
+func updateTask(runID, taskID string, change func(*runs.Task) error) (*runs.Task, error) {
+	run, err := runs.Update(runID, func(run *runs.Run) error {
+		task := run.Tasks[taskID]
+		if task == nil {
+			return fmt.Errorf("unknown task %q in run %q", taskID, runID)
+		}
+		return change(task)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return run.Tasks[taskID], nil
+}
