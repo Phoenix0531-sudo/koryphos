@@ -1,0 +1,542 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/curedbylethe/koryphos/internal/runs"
+	"github.com/curedbylethe/koryphos/internal/transport"
+)
+
+func TestCommandContract(t *testing.T) {
+	f := fixture(t, 3)
+	for _, command := range [][]string{{"help"}, {"version"}, {"init"}, {"profiles", "list"}} {
+		code, stdout, stderr := invoke(f.terminal, command...)
+		if code != 0 || !json.Valid([]byte(stdout)) || stderr != "" {
+			t.Fatalf("%v = (%d, %q, %q)", command, code, stdout, stderr)
+		}
+	}
+	config := filepath.Join(f.repo, ".koryphos.toml")
+	before, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range [][]string{{"init"}, {"run", "create", "-limit", "2", "run"}, {"worker", "wait", "run", "task", "-timeout", "0s"}} {
+		code, stdout, stderr := invoke(f.terminal, command...)
+		if code == 0 || stdout != "" || stderr == "" {
+			t.Fatalf("%v = (%d, %q, %q)", command, code, stdout, stderr)
+		}
+	}
+	after, err := os.ReadFile(config)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("init changed existing config: %v", err)
+	}
+}
+
+func TestDryRunDoesNotDiscloseOrLaunch(t *testing.T) {
+	f := fixture(t, 3)
+	code, stdout, stderr := invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-model", "secret-model", "-dry-run")
+	if code != 0 || !strings.Contains(stdout, `"dry_run":true`) || strings.Contains(stdout+stderr, "secret") {
+		t.Fatalf("dry run = (%d, %q, %q)", code, stdout, stderr)
+	}
+	run, err := runs.Load("run")
+	if err != nil || len(run.Tasks) != 0 {
+		t.Fatalf("dry run changed the ledger: %v, %v", run, err)
+	}
+	code, stdout, stderr = invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-mode", "exec")
+	if code == 0 || stdout != "" || !strings.Contains(stderr, "exec mode") {
+		t.Fatalf("exec = (%d, %q, %q)", code, stdout, stderr)
+	}
+	start := []string{"worker", "start", "run", "task", "-brief", f.brief, "-dry-run"}
+	for _, overrides := range [][]string{
+		{"-mode", "exec", "-worker-mode", "interactive"},
+		{"-worker-mode", "interactive", "-mode", "exec"},
+	} {
+		code, stdout, stderr := invoke(f.terminal, append(start, overrides...)...)
+		if code != 0 || !strings.Contains(stdout, `"mode":"interactive"`) || stderr != "" {
+			t.Errorf("mode override %v = (%d, %q, %q)", overrides, code, stdout, stderr)
+		}
+	}
+	code, stdout, stderr = invoke(f.terminal, append(start, "-mode", "interactive", "-worker-mode", "exec")...)
+	if code == 0 || stdout != "" || !strings.Contains(stderr, "exec mode") {
+		t.Errorf("effective worker exec = (%d, %q, %q)", code, stdout, stderr)
+	}
+}
+
+func TestStartReportReview(t *testing.T) {
+	f := fixture(t, 3)
+	terminal := transport.Terminal{ID: "terminal", Tab: "tab", Pane: "pane", Status: "idle"}
+	f.terminal.start = func(_, pane, _, dir, _ string, argv []string) (transport.Terminal, error) {
+		task := mustTask(t, "task")
+		if task.State != "reserved" || len(task.Terminal) != 0 || pane != "pane_fixture" || dir != f.repo {
+			t.Fatalf("launch with invalid reservation: %+v, %s, %s", task, pane, dir)
+		}
+		command := strings.Join(argv, " ")
+		if !strings.Contains(command, "worker-model") || strings.Contains(command, "invocation-model") || strings.Contains(command, "secret prompt") {
+			t.Fatalf("unexpected launch argv: %v", argv)
+		}
+		return terminal, nil
+	}
+	f.terminal.inspect = echoTerminal
+	f.terminal.wait = echoWait
+	f.terminal.send = func(observed transport.Terminal, brief string, timeout time.Duration) (transport.Terminal, error) {
+		task := mustTask(t, "task")
+		record, err := recordedTerminal(task)
+		if err != nil || record.ID != terminal.ID || record.Dispatch != sending || task.State != "uncertain" {
+			t.Fatalf("submission intent was not durable: %+v (%v)", task, err)
+		}
+		if timeout != sendTimeout || !sameTerminal(terminal, observed) ||
+			!strings.Contains(brief, "engentic-engineer skill") || !strings.Contains(brief, "engineer workflow") ||
+			!strings.HasSuffix(brief, "secret prompt\n") {
+			t.Fatalf("invalid submission: %v, %q, %v", observed, brief, timeout)
+		}
+		return observed, nil
+	}
+	f.terminal.read = func(transport.Terminal) (string, error) { return "MANAGER: DONE", nil }
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief,
+		"-model", "invocation-model", "-worker-model", "worker-model", "-skill", "engentic-engineer", "-workflow", "engineer")
+	mustInvoke(t, f.terminal, "worker", "inspect", "run", "task")
+	code, _, _ := invoke(f.terminal, "worker", "review", "run", "task", "-revision", f.revision)
+	if code == 0 {
+		t.Fatal("terminal screen authorized review without a report")
+	}
+	code, _, _ = invoke(f.terminal, "worker", "start", "run", "dependent", "-brief", f.brief, "-after", "task")
+	if code == 0 {
+		t.Fatal("unreviewed task released dependency")
+	}
+
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief)
+	mustInvoke(t, f.terminal, "worker", "review", "run", "task", "-revision", f.revision)
+	if task := mustTask(t, "task"); task.State != "reviewed" || task.Reviewed != f.revision {
+		t.Fatalf("review evidence missing: %+v", task)
+	}
+	f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
+		return transport.Terminal{ID: "dependent-terminal", Status: "blocked"}, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "dependent", "-brief", f.brief, "-after", "task")
+	f.git(t, "commit", "--allow-empty", "-m", "New revision")
+	mustInvoke(t, f.terminal, "resume", "run")
+	if task := mustTask(t, "task"); task.State != "stale" {
+		t.Fatalf("changed reviewed Git revision remained valid: %+v", task)
+	}
+	if task := mustTask(t, "dependent"); task.State != "stale" {
+		t.Fatalf("Git change did not invalidate dependent: %+v", task)
+	}
+}
+
+func TestPendingAndConcurrentSend(t *testing.T) {
+	t.Run("success", func(t *testing.T) { checkConcurrentSend(t, false) })
+	t.Run("timeout", func(t *testing.T) { checkConcurrentSend(t, true) })
+}
+
+func checkConcurrentSend(t *testing.T, timeout bool) {
+	t.Helper()
+	f := fixture(t, 1)
+	other := filepath.Join(filepath.Dir(f.repo), "other")
+	f.git(t, "worktree", "add", "-b", "other", other)
+	terminal := transport.Terminal{ID: "terminal", Workspace: "workspace", Status: "starting"}
+	f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
+		return terminal, nil
+	}
+	f.terminal.inspect = echoTerminal
+	f.terminal.wait = func(observed transport.Terminal, _ time.Duration) (transport.Terminal, error) {
+		return observed, context.DeadlineExceeded
+	}
+	code, stdout, stderr := invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
+	if code != 124 || stdout != "" || !strings.Contains(stderr, "pending") {
+		t.Fatalf("readiness timeout = (%d, %q, %q)", code, stdout, stderr)
+	}
+
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		observed.Workspace = "wrong-workspace"
+		return observed, nil
+	}
+	if code, _, _ := invoke(f.terminal, "worker", "send", "run", "task", "-brief", f.brief); code == 0 {
+		t.Fatal("send accepted a mismatched terminal identity")
+	}
+	if task := mustTask(t, "task"); task.State != "uncertain" || !strings.Contains(task.Blocker, "identity") {
+		t.Fatalf("identity mismatch was not recorded: %+v", task)
+	}
+
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		observed.Status = "blocked"
+		return observed, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "send", "run", "task", "-brief", f.brief)
+	if task := mustTask(t, "task"); task.State != "blocked" {
+		t.Fatalf("blocked evidence was not persisted: %+v", task)
+	}
+
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		observed.Status = "idle"
+		return observed, nil
+	}
+	f.terminal.wait = echoWait
+	f.terminal.start = blockedTestWorker
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.terminal.send = func(observed transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		select {
+		case <-entered:
+			t.Error("attempted duplicate submission")
+			return observed, context.DeadlineExceeded
+		default:
+			close(entered)
+		}
+		<-release
+		if timeout {
+			return observed, context.DeadlineExceeded
+		}
+		return observed, nil
+	}
+	done := make(chan int, 1)
+	go func() {
+		code, _, _ := invoke(f.terminal, "worker", "send", "run", "task", "-brief", f.brief)
+		done <- code
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("first submission did not reach transport")
+	}
+	code, _, _ = invoke(f.terminal, "worker", "send", "run", "task", "-brief", f.brief)
+	if reportCode, _, stderr := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief); reportCode == 0 || !strings.Contains(stderr, "submission") {
+		t.Errorf("report during submission = (%d, %q)", reportCode, stderr)
+	}
+	if reportCode, _, _ := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped"); reportCode == 0 {
+		t.Error("confirmation accepted an idle terminal during submission")
+	}
+	if startCode, _, stderr := invoke(f.terminal, "worker", "start", "run", "other", "-brief", f.brief, "-tree", other); startCode == 0 || !strings.Contains(stderr, "concurrency limit") {
+		t.Errorf("independent start during submission = (%d, %q)", startCode, stderr)
+	}
+	close(release)
+	wantCode := 0
+	if timeout {
+		wantCode = 124
+	}
+	if first := <-done; code == 0 || first != wantCode {
+		t.Fatalf("concurrent/recovering sends returned %d and %d", code, first)
+	}
+	if !timeout {
+		mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief)
+		mustInvoke(t, f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief, "-tree", other)
+		return
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	task := mustTask(t, "task")
+	record, err := recordedTerminal(task)
+	if err != nil || record.Dispatch != sending || task.State != "uncertain" {
+		t.Fatalf("resume discarded submission uncertainty: %+v (%v)", task, err)
+	}
+	if code, _, _ := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped"); code == 0 {
+		t.Error("confirmation accepted an idle terminal after timeout")
+	}
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		observed.Status, observed.ID = "exited", "unrelated-terminal"
+		return observed, nil
+	}
+	if code, _, _ := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped"); code == 0 {
+		t.Error("confirmation accepted the exit of a different terminal")
+	}
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		observed.Status = "exited"
+		return observed, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+	task = mustTask(t, "task")
+	record, err = recordedTerminal(task)
+	if err != nil || record.Status != "exited" || record.Dispatch != stopped || task.State != "reported" {
+		t.Fatalf("verified stop did not preserve exit and report: %+v, %+v (%v)", record, task, err)
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief, "-tree", other)
+}
+
+func TestResumeInterruptedLaunch(t *testing.T) {
+	f := fixture(t, 3)
+	_, err := runs.Update("run", func(run *runs.Run) error {
+		return run.Reserve("crashed", f.repo, "brief", nil, json.RawMessage("{}"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	if task := mustTask(t, "crashed"); task.State != "uncertain" || task.Blocker == "" {
+		t.Fatalf("unrecorded launch was not recovered: %+v", task)
+	}
+}
+
+func TestResumeStaleWorkerExit(t *testing.T) {
+	t.Run("submitted", func(t *testing.T) { checkStaleWorkerExit(t, false) })
+	t.Run("unconfirmed", func(t *testing.T) { checkStaleWorkerExit(t, true) })
+}
+
+func checkStaleWorkerExit(t *testing.T, timeout bool) {
+	t.Helper()
+	f := fixture(t, 1)
+	tree := filepath.Join(filepath.Dir(f.repo), "worker")
+	f.git(t, "worktree", "add", "-b", "worker", tree)
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = echoTerminal
+	f.terminal.wait = echoWait
+	f.terminal.send = func(observed transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		if timeout {
+			return observed, context.DeadlineExceeded
+		}
+		return observed, nil
+	}
+	wantCode, wantStaleFrom := 0, "active"
+	if timeout {
+		wantCode, wantStaleFrom = 124, "uncertain"
+	}
+	if code, _, stderr := invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-tree", tree); code != wantCode {
+		t.Fatalf("start = (%d, %q), want exit %d", code, stderr, wantCode)
+	}
+	f.git(t, "-C", tree, "switch", "-c", "different")
+	mustInvoke(t, f.terminal, "resume", "run")
+	before := mustTask(t, "task")
+	if before.State != "stale" || before.StaleFrom != wantStaleFrom || before.StaleReason == "" {
+		t.Fatalf("live worker did not become stale: %+v", before)
+	}
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		code := 3
+		observed.Status, observed.Exit = "exited", &code
+		return observed, nil
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	task := mustTask(t, "task")
+	record, err := recordedTerminal(task)
+	if err != nil || record.Status != "exited" || record.Exit == nil || *record.Exit != 3 ||
+		task.State != "stale" || task.StaleReason != before.StaleReason || task.Branch != before.Branch {
+		t.Fatalf("stale worker lost Git or exit evidence: %+v, %+v (%v)", task, record, err)
+	}
+	f.terminal.start = blockedTestWorker
+	if timeout {
+		if code, _, stderr := invoke(f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief); code == 0 || !strings.Contains(stderr, "concurrency limit") {
+			t.Fatalf("start before confirming stop = (%d, %q)", code, stderr)
+		}
+		f.terminal.inspect = func(transport.Terminal) (transport.Terminal, error) {
+			return transport.Terminal{}, errors.New("terminal is gone")
+		}
+		mustInvoke(t, f.terminal, "resume", "run")
+		mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+		task = mustTask(t, "task")
+		if task.State != "stale" || task.StaleReason != before.StaleReason || task.Report == "" {
+			t.Fatalf("confirming a stale worker's stop lost Git evidence or the report: %+v", task)
+		}
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief)
+}
+
+func TestResumeDoesNotReopenFailedWorker(t *testing.T) {
+	f := fixture(t, 1)
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = echoTerminal
+	f.terminal.wait = echoWait
+	f.terminal.send = func(observed transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return observed, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		code := 7
+		observed.Status, observed.Exit = "exited", &code
+		return observed, nil
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	exited := mustTask(t, "task")
+	if exited.State != "failed" {
+		t.Fatalf("worker did not fail after verified exit: %+v", exited)
+	}
+	f.terminal.start = blockedTestWorker
+	mustInvoke(t, f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief)
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		if observed.ID == "terminal" {
+			return transport.Terminal{}, errors.New("terminal is gone")
+		}
+		return observed, nil
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	task := mustTask(t, "task")
+	if task.State != "failed" || task.Blocker != exited.Blocker || !sameJSON(task.Terminal, exited.Terminal) {
+		t.Fatalf("missing terminal undid verified exit: %+v", task)
+	}
+	mustInvoke(t, f.terminal, "worker", "report", "run", "replacement", "-file", f.brief)
+	mustInvoke(t, f.terminal, "worker", "start", "run", "third", "-brief", f.brief)
+}
+
+func idleTestWorker(string, string, string, string, string, []string) (transport.Terminal, error) {
+	return transport.Terminal{ID: "terminal", Status: "idle"}, nil
+}
+
+func blockedTestWorker(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+	return transport.Terminal{ID: name, Status: "blocked"}, nil
+}
+
+type testFixture struct {
+	repo, brief, revision string
+	terminal              terminalAPI
+}
+
+func fixture(t *testing.T, limit int) testFixture {
+	t.Helper()
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("CMUX_PANE_ID", "pane_fixture")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	bin := filepath.Join(tmp, "bin")
+	repo := filepath.Join(tmp, "repo")
+	for _, dir := range []string{bin, repo} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	root, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := testFixture{repo: root, brief: filepath.Join(tmp, "brief")}
+	f.git(t, "-c", "init.templateDir=", "init", "-b", "fixture")
+	f.git(t, "commit", "--allow-empty", "-m", "Fixture")
+	f.revision = f.git(t, "rev-parse", "HEAD")
+	if err := os.WriteFile(f.brief, []byte("secret prompt\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(f.repo)
+	mustInvoke(t, f.terminal, "run", "create", "run", "-limit", strconv.Itoa(limit))
+	return f
+}
+
+func (f testFixture) git(t *testing.T, args ...string) string {
+	t.Helper()
+	cmdArgs := []string{"-C", f.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false"}
+	cmd := exec.Command("git", append(cmdArgs, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %s (%v)", args, out, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func echoTerminal(terminal transport.Terminal) (transport.Terminal, error) {
+	return terminal, nil
+}
+
+func echoWait(terminal transport.Terminal, _ time.Duration) (transport.Terminal, error) {
+	return terminal, nil
+}
+
+func invoke(terminal terminalAPI, args ...string) (int, string, string) {
+	var stdout, stderr bytes.Buffer
+	code := execute(args, &stdout, &stderr, terminal)
+	return code, stdout.String(), stderr.String()
+}
+
+func mustInvoke(t *testing.T, terminal terminalAPI, args ...string) {
+	t.Helper()
+	if code, stdout, stderr := invoke(terminal, args...); code != 0 || !json.Valid([]byte(stdout)) || stderr != "" {
+		t.Fatalf("%v = (%d, %q, %q)", args, code, stdout, stderr)
+	}
+}
+
+func mustTask(t *testing.T, id string) *runs.Task {
+	t.Helper()
+	task, err := loadTask("run", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
+func TestCmuxCommandFixture(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+	}{
+		{"timeout", 124},
+		{"ambiguous diagnostic", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCmuxSendError(t, tc.code)
+		})
+	}
+}
+
+func checkCmuxSendError(t *testing.T, wantCode int) {
+	t.Helper()
+	f := fixture(t, 3)
+	file := filepath.Join(filepath.Dir(f.brief), "cmux-fixture")
+	const fake = `#!/bin/sh
+if [ "$1" = "--version" ]; then
+	printf '%s\n' 'cmux fixture'
+	exit 0
+fi
+case "$2 $3" in
+	'agent start')
+		[ "$5 $6" = "--pane pane_fixture" ] || exit 2
+		printf '%s' "$4" > "$KORY_CLI_TEST_NAME"
+		printf '{"terminal_id":"term_fixture","tab_id":"tab_fixture","pane_id":"pane_fixture","workspace_id":"workspace_fixture","state":"ready"}\n'
+		;;
+	'terminal list')
+		name=$(/bin/cat "$KORY_CLI_TEST_NAME")
+		printf '[{"terminal":"term_fixture","tab_id":"tab_fixture","pane_id":"pane_fixture","workspace_id":"workspace_fixture","name":"%s","harness":"codex","status":"idle"}]\n' "$name"
+		;;
+	'terminal term_fixture')
+		case "$4" in
+			show) printf '{"id":"term_fixture","tab_id":"tab_fixture","running":true}\n' ;;
+			wait) exit 0 ;;
+			send)
+				/bin/cat >> "$KORY_CLI_TEST_SUBMISSION"
+				if [ "$KORY_CLI_TEST_EXIT" = 1 ]; then
+					printf '%s\n' 'debug output mentioned agent.waiting_for_input after sending' >&2
+				fi
+				exit "$KORY_CLI_TEST_EXIT"
+				;;
+			*) exit 2 ;;
+		esac
+		;;
+	*) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(file, []byte(fake), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CMUX_TUI_CLI", file)
+	t.Setenv("KORY_CLI_TEST_NAME", file+".name")
+	t.Setenv("KORY_CLI_TEST_SUBMISSION", file+".brief")
+	t.Setenv("KORY_CLI_TEST_EXIT", strconv.Itoa(wantCode))
+	mustInvoke(t, systemTerminal, "doctor")
+	code, stdout, stderr := invoke(systemTerminal, "worker", "start", "run", "task", "-brief", f.brief)
+	wantError := "pending"
+	if wantCode == 1 {
+		wantError = "submission is unconfirmed"
+	}
+	if code != wantCode || stdout != "" || !strings.Contains(stderr, wantError) {
+		t.Errorf("cmux send error = (%d, %q, %q), want exit %d and %q", code, stdout, stderr, wantCode, wantError)
+	}
+	if code, _, _ := invoke(systemTerminal, "worker", "send", "run", "task", "-brief", f.brief); code == 0 {
+		t.Error("ambiguous submission allowed a retry")
+	}
+	submission, err := os.ReadFile(file + ".brief")
+	if err != nil || string(submission) != "secret prompt\n" {
+		t.Fatalf("fixture submission = %q (%v)", submission, err)
+	}
+	record, err := recordedTerminal(mustTask(t, "task"))
+	if err != nil || record.Dispatch != sending || record.Status != "unknown" {
+		t.Fatalf("cmux send error lost uncertainty: %+v (%v)", record, err)
+	}
+}
