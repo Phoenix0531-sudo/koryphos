@@ -290,8 +290,7 @@ var (
 	ErrSubmitted = errors.New("brief submitted but status unavailable")
 )
 
-// Send submits text once to a freshly verified idle worker. A timeout returns
-// the worker identity with unknown status and the timeout error.
+// Send submits text once. A matching receipt survives a later process error.
 func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	timeout, err := waitDuration(timeout)
 	if err != nil {
@@ -316,17 +315,13 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	}
 	confirmed := json.Unmarshal(out, &receipt) == nil && receipt.Sent && receipt.Terminal == t.ID
 	// Nightly can acknowledge submission before its wait for idle expires.
-	if commandExit(err, 124) && confirmed && receipt.TimedOut {
-		t.Status = receipt.Status
-		if t.Status == "working" || t.Status == "blocked" {
+	if confirmed && err != nil {
+		if commandExit(err, 124) && receipt.TimedOut && (receipt.Status == "working" || receipt.Status == "blocked") {
+			t.Status = receipt.Status
 			return t, nil
 		}
 		t.Status = "unknown"
 		return t, errors.Join(ErrSubmitted, err)
-	}
-	if commandExit(err, 124) || errors.Is(err, context.DeadlineExceeded) {
-		t.Status = "unknown"
-		return t, err
 	}
 	if err != nil {
 		t.Status = "unknown"

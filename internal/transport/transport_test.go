@@ -24,6 +24,7 @@ const (
 )
 
 type fakeStep struct {
+	Hang   bool     `json:"hang,omitempty"`
 	Args   []string `json:"args"`
 	Stdin  string   `json:"stdin"`
 	Stdout string   `json:"stdout"`
@@ -80,6 +81,9 @@ func runFakeStep() (int, error) {
 		return 0, fmt.Errorf("cmux stdin %q, want %q", stdin, step.Stdin)
 	}
 	fmt.Fprint(os.Stdout, step.Stdout)
+	if step.Hang {
+		time.Sleep(10 * time.Second)
+	}
 	fmt.Fprint(os.Stderr, step.Stderr)
 	return step.Exit, nil
 }
@@ -389,5 +393,15 @@ func TestMinuteWait(t *testing.T) {
 		list(listRow("idle")), show(true, "running", ""))
 	if _, err := Wait(worker(), time.Minute); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReceiptBeforeProcessDeadline(t *testing.T) {
+	useFake(t, list(listRow("idle")), show(true, "running", ""), fakeStep{
+		Args: []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "1ms"}, Stdin: "prompt", Hang: true,
+		Stdout: fmt.Sprintf(`{"sent":true,"timed_out":true,"terminal":%q,"status":"working"}`, id)})
+	got, err := Send(worker(), "prompt", time.Millisecond)
+	if !errors.Is(err, ErrSubmitted) || got.ID != id || got.Status != "unknown" {
+		t.Fatalf("receipt lost: %+v %v", got, err)
 	}
 }
