@@ -21,12 +21,16 @@ var paneID = regexp.MustCompile(`^pane_[[:alnum:]_-]+$`)
 
 func workerName(runID, taskID string) string {
 	sum := sha256.Sum256([]byte(runID + "\x00" + taskID))
-	return fmt.Sprintf("kory-%x", sum[:12])
+	slug := strings.ToLower(strings.ReplaceAll(taskID, ".", "-"))
+	return fmt.Sprintf("kp-%.16s-%x", slug, sum[:5])
 }
 
 func resolvePane(pane string) (string, error) {
 	if pane == "current" {
 		pane = os.Getenv("CMUX_PANE_ID")
+		if pane == "" {
+			return "current", nil
+		}
 	}
 	if !paneID.MatchString(pane) {
 		return "", errors.New("pass -pane pane_ID or set CMUX_PANE_ID for -pane current")
@@ -41,7 +45,8 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 	set := flags("worker " + action)
 	switch action {
 	case "send":
-		file := set.String("brief", "", "original brief file")
+		next := set.Int("next", 0, "next attempt number for a new instruction")
+		file := set.String("brief", "", "brief file")
 		if err := parse(set, args); err != nil {
 			return nil, err
 		}
@@ -57,7 +62,32 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		if err := json.Unmarshal(task.Config, &settings); err != nil {
 			return nil, fmt.Errorf("read recorded worker settings: %w", err)
 		}
-		return c.dispatch(runID, task, prepareBrief(settings, brief))
+		brief = prepareBrief(settings, brief)
+		if *next != 0 {
+			run, err := runs.Update(runID, func(r *runs.Run) error {
+				current := r.Tasks[taskID]
+				if current == nil || current.Attempt+1 != *next || current.State != "active" {
+					return errors.New("expected next attempt on an active task")
+				}
+				record, err := recordedTerminal(current)
+				if err != nil {
+					return err
+				}
+				if record.Dispatch != submitted || record.Status != "idle" {
+					return errors.New("verify idle state and previous submission before a follow-up")
+				}
+				if err := r.FollowUp(current, brief); err != nil {
+					return err
+				}
+				record.Dispatch = pending
+				return storeTerminal(current, record)
+			})
+			if err != nil {
+				return nil, err
+			}
+			task = run.Tasks[taskID]
+		}
+		return c.dispatch(runID, task, brief)
 	case "wait":
 		timeout := set.Duration("timeout", 30*time.Second, "maximum wait")
 		if err := parse(set, args); err != nil {
@@ -233,9 +263,6 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if settings.Mode == "exec" {
 		return nil, errors.New("exec mode is unavailable in v0.1.0")
 	}
-	if settings.Harness != "codex" {
-		return nil, errors.New("v0.1.0 cmux transport requires the Codex harness")
-	}
 	argv, err := profile.Command(settings, worktree, "")
 	if err != nil {
 		if *dryRun {
@@ -244,13 +271,12 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		return nil, err
 	}
 	if *dryRun {
+		settings.Account = ""
 		return struct {
-			DryRun  bool   `json:"dry_run"`
-			Harness string `json:"harness"`
-			Mode    string `json:"mode"`
-		}{true, settings.Harness, settings.Mode}, nil
+			DryRun bool `json:"dry_run"`
+			profile.Settings
+		}{true, settings}, nil
 	}
-
 	targetPane, err := resolvePane(*pane)
 	if err != nil {
 		return nil, err
@@ -264,7 +290,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		return nil, err
 	}
 	if _, err := runs.Update(runID, func(run *runs.Run) error {
-		return run.Reserve(taskID, worktree, brief, deps, config)
+		return run.ReserveLimited(taskID, worktree, brief, deps, config, settings.Concurrency)
 	}); err != nil {
 		return nil, err
 	}

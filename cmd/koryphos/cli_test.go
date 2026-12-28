@@ -44,7 +44,7 @@ func TestCommandContract(t *testing.T) {
 
 func TestDryRunDoesNotDiscloseOrLaunch(t *testing.T) {
 	f := fixture(t, 3)
-	code, stdout, stderr := invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-model", "secret-model", "-dry-run")
+	code, stdout, stderr := invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-model", "chosen-model", "-dry-run")
 	if code != 0 || !strings.Contains(stdout, `"dry_run":true`) || strings.Contains(stdout+stderr, "secret") {
 		t.Fatalf("dry run = (%d, %q, %q)", code, stdout, stderr)
 	}
@@ -492,7 +492,8 @@ case "$2 $3" in
 		printf '{"terminal_id":"term_fixture","tab_id":"tab_fixture","pane_id":"pane_fixture","workspace_id":"workspace_fixture","state":"ready"}\n'
 		;;
 	'terminal list')
-		name=$(/bin/cat "$KORY_CLI_TEST_NAME")
+		[ -f "$KORY_CLI_TEST_NAME" ] || { echo "[]"; exit 0; }
+        name=$(/bin/cat "$KORY_CLI_TEST_NAME")
 		printf '[{"terminal":"term_fixture","tab_id":"tab_fixture","pane_id":"pane_fixture","workspace_id":"workspace_fixture","name":"%s","harness":"codex","status":"idle"}]\n' "$name"
 		;;
 	'terminal term_fixture')

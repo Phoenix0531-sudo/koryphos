@@ -47,6 +47,9 @@ type Task struct {
 // Reserve records one attempt and writes its brief as a private file.
 // Call it inside Update to hold the run lock through ledger publication.
 func (r *Run) Reserve(id, tree, brief string, deps []string, config json.RawMessage) error {
+	return r.ReserveLimited(id, tree, brief, deps, config, r.Limit)
+}
+func (r *Run) ReserveLimited(id, tree, brief string, deps []string, config json.RawMessage, limit int) error {
 	if err := checkName(id); err != nil {
 		return err
 	}
@@ -65,8 +68,9 @@ func (r *Run) Reserve(id, tree, brief string, deps []string, config json.RawMess
 			inFlight++
 		}
 	}
-	if inFlight >= r.Limit {
-		return fmt.Errorf("run %q has reached its concurrency limit of %d", r.ID, r.Limit)
+	limit = min(limit, r.Limit)
+	if inFlight >= limit {
+		return fmt.Errorf("run %q has reached its concurrency limit of %d", r.ID, limit)
 	}
 
 	evidence := newEvidence(r)
@@ -289,4 +293,14 @@ func (e *gitEvidence) checkReview(id string) error {
 		return fmt.Errorf("task %q reviewed %s, current HEAD is %s", id, task.Reviewed, actual.head)
 	}
 	return e.dependencies(task)
+}
+
+func (r *Run) FollowUp(task *Task, brief string) error {
+	path, err := writeBrief(r.dir, task.ID, brief)
+	if err != nil {
+		return err
+	}
+	task.Brief = path
+	task.Attempt++
+	return nil
 }
