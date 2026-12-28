@@ -1,0 +1,300 @@
+package runs
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func testGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	output, err := git(dir, append([]string{"-c", "user.name=Runs Test", "-c", "user.email=runs@example.invalid",
+		"-c", "commit.gpgSign=false", "-c", "core.hooksPath=" + filepath.Join(dir, ".no-hooks")}, args...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return output
+}
+
+func testRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	testGit(t, dir, "init", "--initial-branch=main")
+	testGit(t, dir, "commit", "--allow-empty", "-m", "base")
+	return dir
+}
+
+func testRun(t *testing.T, repo string, limit int) *Run {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "local", "state"))
+	r, err := Create("release.1", repo, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func updateRun(t *testing.T, id string, change func(*Run) error) *Run {
+	t.Helper()
+	r, err := Update(id, change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func reserveTask(t *testing.T, run, task, tree string, deps ...string) *Task {
+	t.Helper()
+	return updateRun(t, run, func(r *Run) error {
+		return r.Reserve(task, tree, "A private brief.\n", deps, json.RawMessage(`{"mode":"custom"}`))
+	}).Tasks[task]
+}
+
+func reportTask(t *testing.T, run, task string) {
+	t.Helper()
+	updateRun(t, run, func(r *Run) error {
+		r.Tasks[task].State = "reported"
+		r.Tasks[task].Report = "Report contents"
+		return nil
+	})
+}
+
+func reviewTask(t *testing.T, run, task, revision string) {
+	t.Helper()
+	reportTask(t, run, task)
+	updateRun(t, run, func(r *Run) error { return r.Review(task, revision) })
+}
+
+func TestReserveAndReview(t *testing.T) {
+	repo := testRepo(t)
+	tree := filepath.Join(t.TempDir(), "linked tree")
+	testGit(t, repo, "worktree", "add", "-b", "worker/task", tree)
+	r := testRun(t, repo, 2)
+	if r.CreatedAt.IsZero() || r.UpdatedAt.IsZero() {
+		t.Fatal("run timestamps are missing")
+	}
+	if _, err := Create(r.ID, tree, 2); err == nil {
+		t.Fatal("duplicate run accepted")
+	}
+	task := reserveTask(t, r.ID, "writer", tree)
+	head := testGit(t, tree, "rev-parse", "HEAD")
+	if task.Branch != "worker/task" || task.Start != head || task.State != "reserved" ||
+		task.Attempt != 1 || task.CreatedAt.IsZero() || task.UpdatedAt.IsZero() {
+		t.Fatalf("reservation = %+v", task)
+	}
+	dir, err := Dir(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, mode := range map[string]os.FileMode{
+		filepath.Dir(dir): 0o700, dir: 0o700, task.Brief: 0o600,
+		filepath.Join(dir, ledgerName): 0o600, filepath.Join(dir, "run.lock"): 0o600,
+	} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != mode {
+			t.Fatalf("permissions at %s = %v, %v", path, info, err)
+		}
+	}
+	brief, err := os.ReadFile(task.Brief)
+	if err != nil || string(brief) != "A private brief.\n" {
+		t.Fatalf("brief = %q, %v", brief, err)
+	}
+	for _, change := range []func(*Run) error{
+		func(r *Run) error { return r.Reserve("writer", tree, "", nil, nil) },
+		func(r *Run) error { return r.Reserve("bad/../task", tree, "", nil, nil) },
+		func(r *Run) error { return r.Reserve("child", tree, "", []string{"missing"}, nil) },
+		func(r *Run) error { return r.Reserve("child", tree, "", []string{"writer"}, nil) },
+		func(r *Run) error { return r.Reserve("child", tree, "", nil, json.RawMessage("{")) },
+		func(r *Run) error { return r.Review("writer", head) },
+		func(r *Run) error {
+			r.Tasks["writer"].State = "reported"
+			r.Tasks["writer"].Report = " \n"
+			return r.Review("writer", head)
+		},
+	} {
+		if _, err := Update(r.ID, change); err == nil {
+			t.Fatal("accepted invalid reservation or review")
+		}
+	}
+	reportTask(t, r.ID, "writer")
+	for _, revision := range []string{"", head[:12], "HEAD", strings.Repeat("0", len(head))} {
+		if _, err := Update(r.ID, func(r *Run) error { return r.Review("writer", revision) }); err == nil {
+			t.Fatalf("accepted review revision %q", revision)
+		}
+	}
+	testGit(t, tree, "commit", "--allow-empty", "-m", "worker change")
+	reviewed := testGit(t, tree, "rev-parse", "HEAD")
+	r = updateRun(t, r.ID, func(r *Run) error {
+		r.Tasks["writer"].Terminal = json.RawMessage(`{"id":"terminal"}`)
+		return r.Review("writer", reviewed)
+	})
+	if r.Tasks["writer"].Reviewed != reviewed || r.Tasks["writer"].State != "reviewed" {
+		t.Fatalf("review = %+v", r.Tasks["writer"])
+	}
+	if _, err := Update(r.ID, func(r *Run) error {
+		return r.Reserve("child", tree, "", []string{"writer", "writer"}, nil)
+	}); err == nil {
+		t.Fatal("accepted duplicate dependency")
+	}
+	child := reserveTask(t, r.ID, "child", tree, "writer")
+	if child.Tree != task.Tree || child.Brief == task.Brief {
+		t.Fatalf("shared tree reservation = %+v", child)
+	}
+	r, err = Load(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(r.Tasks["writer"].Terminal) || !json.Valid(r.Tasks["writer"].Config) ||
+		r.Tasks["writer"].Report != "Report contents" || r.Tasks["child"].Deps[0] != "writer" {
+		t.Fatalf("round-trip lost task data: %+v", r.Tasks["writer"])
+	}
+}
+
+func TestReconcileTransitiveStaleness(t *testing.T) {
+	repo := testRepo(t)
+	parent := filepath.Join(t.TempDir(), "parent")
+	testGit(t, repo, "worktree", "add", "-b", "parent", parent)
+	r := testRun(t, repo, 1)
+	first := reserveTask(t, r.ID, "first", parent)
+	reviewTask(t, r.ID, first.ID, first.Start)
+	second := reserveTask(t, r.ID, "second", repo, first.ID)
+	reviewTask(t, r.ID, second.ID, second.Start)
+	third := reserveTask(t, r.ID, "third", repo, second.ID)
+	updateRun(t, r.ID, func(r *Run) error {
+		r.Tasks[third.ID].State = "active"
+		r.Tasks[third.ID].Blocker = "retained context"
+		r.Tasks[third.ID].Terminal = json.RawMessage(`"terminal-id"`)
+		return nil
+	})
+	testGit(t, parent, "commit", "--allow-empty", "-m", "after review")
+	// Dependent evidence must be verified even before manual reconciliation.
+	if _, err := Update(r.ID, func(r *Run) error {
+		r.Limit++
+		return r.Reserve("fourth", repo, "", []string{second.ID}, nil)
+	}); err == nil {
+		t.Fatal("accepted dependency with a stale ancestor")
+	}
+	r = updateRun(t, r.ID, (*Run).Reconcile)
+	for _, prior := range []*Task{first, second, third} {
+		task := r.Tasks[prior.ID]
+		if task.State != "stale" || task.StaleReason == "" || task.Attempt != 1 || task.Brief != prior.Brief {
+			t.Fatalf("reconciled task = %+v", task)
+		}
+	}
+	if task := r.Tasks[first.ID]; task.Reviewed != first.Start || task.Report != "Report contents" {
+		t.Fatalf("review evidence lost: %+v", task)
+	}
+	if task := r.Tasks[third.ID]; task.StaleFrom != "active" || string(task.Terminal) != `"terminal-id"` ||
+		task.Blocker != "retained context" {
+		t.Fatalf("terminal evidence lost: %+v", task)
+	}
+	if _, err := Update(r.ID, func(r *Run) error {
+		return r.Reserve("fourth", repo, "", nil, nil)
+	}); err == nil {
+		t.Fatal("a stale active terminal released its slot")
+	}
+	r = updateRun(t, r.ID, (*Run).Reconcile)
+	if len(r.Tasks) != 3 || r.Tasks[third.ID].State != "stale" {
+		t.Fatal("reconciliation retried or reset a task")
+	}
+}
+
+func TestCheckoutIdentityAndBranch(t *testing.T) {
+	repo, other := testRepo(t), testRepo(t)
+	// Give the independent repository the very same commit and branch name.
+	testGit(t, other, "fetch", repo, "main")
+	testGit(t, other, "reset", "--hard", "FETCH_HEAD")
+	r := testRun(t, repo, 3)
+	t.Setenv("GIT_DIR", filepath.Join(repo, ".git"))
+	t.Setenv("GIT_WORK_TREE", repo)
+	if _, err := Update(r.ID, func(r *Run) error {
+		return r.Reserve("foreign", other, "", nil, nil)
+	}); err == nil {
+		t.Fatal("accepted a different common Git directory")
+	}
+	linked := filepath.Join(t.TempDir(), "linked")
+	testGit(t, repo, "worktree", "add", "-b", "linked", linked)
+	missing := filepath.Join(t.TempDir(), "missing")
+	testGit(t, repo, "worktree", "add", "-b", "missing", missing)
+	wrongRepo := filepath.Join(t.TempDir(), "wrong-repo")
+	testGit(t, repo, "worktree", "add", "-b", "wrong-repo", wrongRepo)
+	first := reserveTask(t, r.ID, "branch", linked)
+	second := reserveTask(t, r.ID, "missing", missing)
+	third := reserveTask(t, r.ID, "different-repository", wrongRepo)
+	testGit(t, linked, "switch", "-c", "changed")
+	testGit(t, repo, "worktree", "remove", missing)
+	testGit(t, repo, "worktree", "remove", wrongRepo)
+	testGit(t, other, "worktree", "add", "-b", "wrong-repo", wrongRepo)
+	reportTask(t, r.ID, first.ID)
+	if _, err := Update(r.ID, func(r *Run) error { return r.Review(first.ID, first.Start) }); err == nil {
+		t.Fatal("accepted a review after a branch change at the same HEAD")
+	}
+	r = updateRun(t, r.ID, (*Run).Reconcile)
+	for _, id := range []string{first.ID, second.ID, third.ID} {
+		if r.Tasks[id].State != "stale" {
+			t.Fatalf("invalid worktree not marked stale: %+v", r.Tasks[id])
+		}
+	}
+	testGit(t, linked, "switch", "--detach")
+	updateRun(t, r.ID, func(r *Run) error {
+		r.Tasks[third.ID].State = "failed"
+		return nil
+	})
+	if _, err := Update(r.ID, func(r *Run) error {
+		return r.Reserve("detached", linked, "", nil, nil)
+	}); err == nil || !strings.Contains(err.Error(), "symbolic-ref") {
+		t.Fatalf("expected detached HEAD rejection, got %v", err)
+	}
+}
+
+func TestInterruptedUpdateHelper(t *testing.T) {
+	run := os.Getenv("KORY_RUNS_INTERRUPT_ID")
+	if run == "" {
+		return
+	}
+	_, err := Update(run, func(r *Run) error {
+		r.Tasks["stable"].State = "active"
+		if err := r.Reserve("interrupted", r.Tasks["stable"].Tree, "an unpublished brief", nil, nil); err != nil {
+			return err
+		}
+		file, err := os.CreateTemp(r.dir, ".run-*.tmp")
+		if err != nil {
+			return err
+		}
+		_, err = file.WriteString("{\"id\":")
+		if err := finishFile(file, err); err != nil {
+			return err
+		}
+		// Exit without unwinding Update or explicitly releasing its flock.
+		os.Exit(71)
+		return nil
+	})
+	t.Fatalf("interrupted writer returned: %v", err)
+}
+
+func TestInterruptedUpdate(t *testing.T) {
+	repo := testRepo(t)
+	r := testRun(t, repo, 2)
+	stable := reserveTask(t, r.ID, "stable", repo)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestInterruptedUpdateHelper$")
+	cmd.Env = append(os.Environ(), "KORY_RUNS_INTERRUPT_ID="+r.ID)
+	output, err := cmd.CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 71 {
+		t.Fatalf("writer did not reach interruption point: %v\n%s", err, output)
+	}
+	r, err = Load(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Tasks) != 1 || r.Tasks[stable.ID].State != "reserved" || r.Tasks[stable.ID].Brief != stable.Brief {
+		t.Fatalf("interrupted writer changed the published ledger: %+v", r.Tasks)
+	}
+	recovered := reserveTask(t, r.ID, "interrupted", repo)
+	brief, err := os.ReadFile(recovered.Brief)
+	if err != nil || string(brief) != "A private brief.\n" || recovered.Attempt != 1 {
+		t.Fatalf("recovered brief = %q, %v, attempt %d", brief, err, recovered.Attempt)
+	}
+}

@@ -1,0 +1,83 @@
+package runs
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+type checkout struct {
+	root   string
+	common string
+	branch string
+	head   string
+}
+
+func commonDir(dir string) (string, error) {
+	common, err := git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	return canonicalDir(common)
+}
+
+func readCheckout(dir string) (checkout, error) {
+	top, err := git(dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return checkout{}, err
+	}
+	root, err := canonicalDir(top)
+	if err != nil {
+		return checkout{}, err
+	}
+	common, err := commonDir(root)
+	if err != nil {
+		return checkout{}, err
+	}
+	ref, err := git(root, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return checkout{}, err
+	}
+	branch, ok := strings.CutPrefix(ref, "refs/heads/")
+	if !ok || branch == "" {
+		return checkout{}, fmt.Errorf("HEAD in %q is not a local branch", root)
+	}
+	head, err := git(root, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return checkout{}, err
+	}
+	return checkout{root: root, common: common, branch: branch, head: head}, nil
+}
+
+func canonicalDir(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
+}
+
+func git(dir string, args ...string) (string, error) {
+	if dir == "" {
+		return "", fmt.Errorf("Git directory is required")
+	}
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	// An inherited Git override must not redirect evidence to another checkout.
+	cmd.Env = make([]string, 0)
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "GIT_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	output, err := cmd.Output()
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
+			return "", fmt.Errorf("git %s in %q: %w: %s", args[0], dir, err, strings.TrimSpace(string(exit.Stderr)))
+		}
+		return "", fmt.Errorf("git %s in %q: %w", args[0], dir, err)
+	}
+	return strings.TrimSuffix(string(output), "\n"), nil
+}
