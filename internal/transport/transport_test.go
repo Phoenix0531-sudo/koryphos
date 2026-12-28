@@ -151,7 +151,7 @@ func startStep(dir, placement, state string, exit int, argv []string) fakeStep {
 }
 
 func TestDoctorUsesNightlyOverride(t *testing.T) {
-	path := useFake(t, fakeStep{Args: []string{"--version"}, Stdout: "cmux 2.0.0\n"})
+	path := useFake(t, fakeStep{Args: []string{"--version"}, Stdout: "cmux 2.0.0\n"}, list(""))
 	got, err := Doctor()
 	if err != nil || got != path+" (cmux 2.0.0)" {
 		t.Fatalf("Doctor = %q, %v", got, err)
@@ -314,7 +314,7 @@ func TestSendReportsDialogRaisedAfterPreflight(t *testing.T) {
 			Args:   []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "30s"},
 			Stdin:  "first message",
 			Exit:   1,
-			Stderr: "agent.waiting_for_input: trust dialog",
+			Stderr: `{"code":"agent.waiting_for_input"}`,
 		})
 	got, err := Send(worker(), "first message", 0)
 	if err == nil || got.Status != "blocked" {
@@ -340,5 +340,29 @@ func TestReadRejectsMissingText(t *testing.T) {
 		fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: "{}"})
 	if _, err := Read(worker()); err == nil {
 		t.Fatal("Read accepted a response without screen text")
+	}
+}
+
+func TestDialogRequiresStructuredEvidence(t *testing.T) {
+	if hasErrorCode([]byte(`{"message":"agent.waiting_for_input"}`), fmt.Errorf("unknown"), "agent.waiting_for_input") {
+		t.Fatal("diagnostic text authorized a retry")
+	}
+}
+
+func TestSecondaryHarnessIdentity(t *testing.T) {
+	for _, h := range []string{"claude", "opencode"} {
+		dir := t.TempDir()
+		argv := []string{"/bin/" + h}
+		start := startStep(dir, "tab", "ready", 0, argv)
+		for i, arg := range start.Args {
+			if arg == "codex" {
+				start.Args[i] = h
+			}
+		}
+		useFake(t, start, list(strings.Replace(listRow("idle"), "codex", h, 1)), show(true, "running", ""))
+		got, err := Start(name, pane, "tab", dir, h, argv)
+		if err != nil || got.Status != "idle" {
+			t.Fatalf("%s: %+v %v", h, got, err)
+		}
 	}
 }

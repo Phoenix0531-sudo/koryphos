@@ -1,4 +1,4 @@
-// Package transport operates local interactive Codex workers through cmux Nightly.
+// Package transport operates local interactive workers through cmux Nightly.
 package transport
 
 import (
@@ -24,6 +24,7 @@ const (
 
 // Terminal identifies a worker and carries its last observed status and reply.
 type Terminal struct {
+	Harness   string `json:"harness,omitempty"`
 	ID        string `json:"id"`
 	Tab       string `json:"tab"`
 	Pane      string `json:"pane"`
@@ -50,7 +51,7 @@ func nightly() (cli, error) {
 	return cli(path), nil
 }
 
-// Doctor reports the configured local binary and version without connecting to a session.
+// Doctor checks the configured binary and local terminal listing.
 func Doctor() (string, error) {
 	c, err := nightly()
 	if err != nil {
@@ -64,6 +65,10 @@ func Doctor() (string, error) {
 	if version == "" {
 		return "", errors.New("cmux version is empty")
 	}
+	var rows []agentRow
+	if err := c.readJSON(&rows, "terminal", "list", "--agents"); err != nil {
+		return "", err
+	}
 	return fmt.Sprintf("%s (%s)", c, version), nil
 }
 
@@ -73,15 +78,26 @@ var (
 	terminalID = regexp.MustCompile(`^term_[[:alnum:]_-]+$`)
 )
 
-// Start launches a Codex worker. A worker that reaches a dialog or times out
+// Start launches a worker. A worker that reaches a dialog or times out
 // keeps its identity so the caller can inspect it without launching again.
 func Start(name, pane, placement, dir, harness string, argv []string) (Terminal, error) {
 	t := Terminal{Name: name, Status: "starting"}
+	if pane == "current" {
+		c, err := nightly()
+		if err != nil {
+			return t, err
+		}
+		var current struct{ ID string }
+		if err := c.readJSON(&current, "pane", "current", "show"); err != nil {
+			return t, err
+		}
+		pane = current.ID
+	}
 	if !workerName.MatchString(name) || !paneID.MatchString(pane) {
 		return t, errors.New("start requires a valid worker name and an explicit local pane ID")
 	}
-	if harness != "codex" || len(argv) == 0 || !filepath.IsAbs(argv[0]) || !filepath.IsAbs(dir) {
-		return t, errors.New("start requires the codex harness and absolute executable and working directory paths")
+	if (harness != "codex" && harness != "claude" && harness != "opencode") || len(argv) == 0 || !filepath.IsAbs(argv[0]) || !filepath.IsAbs(dir) {
+		return t, errors.New("start requires a supported harness and absolute executable and working directory paths")
 	}
 	args := []string{"agent", "start", name, "--pane", pane}
 	switch placement {
@@ -107,6 +123,7 @@ func Start(name, pane, placement, dir, harness string, argv []string) (Terminal,
 		return t, fmt.Errorf("decode cmux start: %w", err)
 	}
 	t, err = launch.terminal(name)
+	t.Harness = harness
 	if err != nil {
 		return t, err
 	}
@@ -240,7 +257,7 @@ func (c cli) inspect(t Terminal) (Terminal, error) {
 		row = &rows[i]
 	}
 	if row == nil || row.Terminal != t.ID || row.Tab != t.Tab || row.Pane != t.Pane ||
-		row.Workspace != t.Workspace || row.Name != t.Name || row.Harness != "codex" {
+		row.Workspace != t.Workspace || row.Name != t.Name || row.Harness != first(t.Harness, "codex") {
 		return t, fmt.Errorf("no exact agent identity for cmux terminal %q", t.ID)
 	}
 	var record terminalRecord
@@ -416,5 +433,10 @@ func commandExit(err error, code int) bool {
 }
 
 func hasErrorCode(out []byte, err error, code string) bool {
-	return bytes.Contains(out, []byte(code)) || strings.Contains(err.Error(), code)
+	var response struct{ Code string }
+	var failure *cliError
+	if len(out) == 0 && errors.As(err, &failure) {
+		out = []byte(failure.stderr)
+	}
+	return json.Unmarshal(out, &response) == nil && response.Code == code
 }
