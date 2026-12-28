@@ -1,14 +1,11 @@
 package profile
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
-	"time"
 	"unicode"
 )
 
@@ -91,8 +88,13 @@ func (s Settings) validate() error {
 			if s.Effort != "" && !oneOf(s.Effort, "low", "medium", "high", "xhigh", "max") {
 				return fmt.Errorf("unsupported Claude effort %q", s.Effort)
 			}
-		} else if s.Effort != "" || s.Sandbox != "" {
-			return fmt.Errorf("opencode does not support effort or sandbox")
+		} else {
+			if s.Effort != "" || s.Sandbox != "" {
+				return fmt.Errorf("opencode does not support effort or sandbox")
+			}
+			if s.Model != "" {
+				return fmt.Errorf("opencode model overrides are unsupported: launcher capability cannot be verified")
+			}
 		}
 	}
 	return nil
@@ -155,12 +157,6 @@ func Command(s Settings, dir, report string) ([]string, error) {
 		argv = appendOption(argv, "--permission-mode", s.Sandbox)
 	case "opencode":
 		argv = append(argv, dir)
-		if s.Model != "" {
-			if err := requireOpenCodeModel(binary); err != nil {
-				return nil, err
-			}
-			argv = append(argv, "--model", s.Model)
-		}
 	}
 	return argv, nil
 }
@@ -218,22 +214,4 @@ func launchPath(name, path string) (string, error) {
 func pathUnder(dir, path string) string {
 	const separator = string(os.PathSeparator)
 	return strings.TrimSuffix(dir, separator) + separator + path
-}
-
-var modelOption = regexp.MustCompile(`(?m)^[ \t]*(?:-[A-Za-z0-9],?[ \t]+)?--model(?:[ \t=]|$)`)
-
-func requireOpenCodeModel(binary string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, binary, "--help")
-	cmd.Dir = "/"
-	cmd.WaitDelay = time.Second
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("check opencode --help for model support: %w", err)
-	}
-	if !modelOption.Match(output) {
-		return fmt.Errorf("opencode --help does not advertise --model")
-	}
-	return nil
 }

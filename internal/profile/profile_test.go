@@ -284,21 +284,33 @@ func TestCommandOpenCode(t *testing.T) {
 	if want := []string{binary, dir}; err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Command = %v, %v; want %v", got, err, want)
 	}
+}
+
+func TestOpenCodeModelFailsClosed(t *testing.T) {
+	dir, _, project := testConfig(t)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	marker := filepath.Join(bin, "help-probe")
+	t.Setenv("TEST_OPENCODE_PROBE_MARKER", marker)
+	writeFile(t, filepath.Join(bin, "opencode"), `#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = --help ] || exit 99
+printf '%s\n' "$PWD" > "$TEST_OPENCODE_PROBE_MARKER"
+if [ "$PWD" = / ]; then
+    printf '%s\n' 'Options:' '  -m, --model  model to use'
+else
+    printf '%s\n' 'Options:' '  --session  session ID'
+fi
+`, 0700)
 	withModel := Settings{Harness: "opencode", Model: "provider/model"}
-	for _, help := range []string{
-		"Options:\n  --session  session ID",
-		"Example: opencode --model provider/model",
-		"Options:\n  --model-cache  cache",
-	} {
-		writeFile(t, binary, "#!/bin/sh\nprintf '%s\\n' '"+help+"'\n", 0700)
-		if _, err := Command(withModel, dir, ""); err == nil {
-			t.Fatalf("expected rejection for help %q", help)
-		}
+	if got, err := Command(withModel, dir, ""); got != nil || err == nil || !strings.Contains(err.Error(), "model") {
+		t.Errorf("Command = %v, %v; want a model error", got, err)
 	}
-	writeFile(t, binary, "#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = --help ] || exit 99\nprintf '%s\\n' 'Options:' '  -m, --model  model to use'\n", 0700)
-	got, err = Command(withModel, dir, "")
-	if want := []string{binary, dir, "--model", "provider/model"}; err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("Command = %v, %v; want %v", got, err, want)
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("help probe marker should be absent, stat error = %v", err)
+	}
+	writeFile(t, project, "[profiles.default]\nharness = 'opencode'\nmodel = 'provider/model'\n", 0600)
+	if _, err := Resolve(dir, "", Settings{}, Settings{}); err == nil || !strings.Contains(err.Error(), "model") {
+		t.Errorf("Resolve error = %v; want a model error", err)
 	}
 }
 
