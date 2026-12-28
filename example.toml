@@ -1,0 +1,15 @@
+concurrency = 2
+placement = "tab"
+
+[profiles.engineer]
+harness = "codex"
+sandbox = "workspace-write"
+effort = "medium"
+
+[profiles.reviewer]
+harness = "claude"
+sandbox = "plan"
+effort = "high"
+
+[profiles.researcher]
+harness = "opencode"

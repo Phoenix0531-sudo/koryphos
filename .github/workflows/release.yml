@@ -1,0 +1,29 @@
+name: Verify release tag
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: |
+          test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
+          grep -F "## $(cat VERSION)" CHANGELOG.md
+          test -z "$(gofmt -l .)"
+          go mod verify
+          go vet ./...
+          go test ./...
+          go test -race ./...
+          for arch in arm64 amd64; do
+            GOARCH="$arch" go build -trimpath -o "koryphos-darwin-$arch" ./cmd/koryphos
+          done
+          shasum -a 256 koryphos-darwin-*
+          GOBIN="$RUNNER_TEMP/bin" go install ./cmd/koryphos
+          "$RUNNER_TEMP/bin/koryphos" version | grep -F "$(cat VERSION)"
+          "$RUNNER_TEMP/bin/koryphos" skill install "$RUNNER_TEMP/koryphos"

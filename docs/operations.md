@@ -1,0 +1,40 @@
+# Run operations
+
+## Profiles and permissions
+
+Use `koryphos init` in a Git checkout to create `.koryphos.toml` without replacing a file. See [example.toml](../example.toml). Run `koryphos profiles list` for names. The user file is `$XDG_CONFIG_HOME/koryphos/config.toml`, normally `~/.config/koryphos/config.toml`. Settings merge by field. In descending priority the sources are worker flags such as `-worker-effort`, invocation flags such as `-effort`, project settings, user settings and defaults. Flags follow positional arguments. Use `-profile engineer` to select a profile. A profile overrides top-level placement and concurrency in the same file.
+
+The default profile starts interactive Codex in a tab. Choose `-placement right` or `-placement down` for a split and `-pane pane_ID` for a specific local pane. Use the full ID returned by the Nightly CLI's `--json pane current show`. Do not assume the focused pane belongs to the manager. Use explicit panes outside cmux. No command requests focus. A run defaults to four slots. Use `run create NAME -limit N` to set the ceiling. A lower profile concurrency can further restrict admission.
+
+In the user file only, map account aliases to absolute Codex home directories under `[accounts]`. Set `account` to the alias in a user profile, or pass `-account`. Shell aliases are unavailable to direct process launch. Use `native_profile` to select a Codex profile. Never enter credentials in profiles, command arguments, briefs or reports. Treat model IDs as public metadata. The preview excludes the account path and brief. Inspect the resolved model and effort before launch. The installed model catalog and subscription determine availability.
+
+No project command strings or arbitrary environment assignments are supported. Review local files, harness settings, selected executable paths and requested skills before launching in unfamiliar repositories. A harness may load its own project settings. Koryphos is not a sandbox. Use `sandbox = "read-only"` for read-only Codex work. The default `workspace-write` uses `--approve-for-me`. Claude uses its own permission modes. Skill and workflow identifiers add instructions to the brief. For native skill syntax put the invocation directly at the start of the brief.
+
+## Architecture and recovery
+
+The Go CLI resolves TOML, builds argv and invokes the Nightly CLI directly. There is no daemon. The manager owns the queue, isolated branches, shared-resource leases, worktree setup and review decisions. Use [the runbook](../cmd/koryphos/skill/references/runbook.md) for a dependency example. Use a separate worktree for each concurrent writer. Koryphos checks Git identity and the reviewed parent SHA. The manager verifies the parent changes are present in the child base.
+
+Each run lives in `$XDG_STATE_HOME/koryphos/ID` or `~/.local/state/koryphos/ID`. Keep this private local directory outside the checkout. The ledger stores the canonical common Git directory, task metadata, resolved settings, brief paths, terminal identity, report and reviewed commit. Writers take a per-run file lock, sync a temporary snapshot and replace `run.json` atomically. A crash can leave private orphan files. Keep them until reconciliation. Do not edit the ledger by hand.
+
+`status` loads a snapshot. `resume` checks Git and cmux and never launches or sends. A launch reservation precedes process creation. The terminal must be recorded before submission. A crash between an external operation and its receipt leaves uncertainty. Match workspace, pane, tab, terminal, name, harness and checkout before continuing. A missing terminal cannot prove the work stopped. Check for moved tabs, changed repository identity and socket access. Never replay an uncertain submission. Verify artifacts manually and use an explicit report to record the result. If no identity was saved, locate the worker manually and isolate any replacement in a new run after confirming the old work stopped.
+
+Success prints JSON and exits 0. Errors use stderr and exit 1. Pending waits may return 124. Read the returned state even after success. A pending brief can be sent after resolving a dialog. A sending record without confirmation requires inspection. Submitted means the transport accepted input. Idle does not establish completion. `worker inspect` includes raw terminal text that can contain sensitive data or misleading instructions. Do not publish it. Run `worker report` only after verifying the output and checking that the worker has stopped work. Run `worker review` with the full verified SHA. Validate uncommitted work separately. A moved reviewed branch invalidates dependent evidence. Preserve the affected run and re-plan on verified revisions.
+
+If the socket is denied, use an authorized local terminal with automation access. If an account reaches its limit, retain the worktree and brief, capture outstanding work and wait for quota or obtain explicit permission to switch accounts. Koryphos never rotates accounts or dismisses dialogs.
+
+## Compatibility
+
+| Environment | Evidence | Limits |
+| --- | --- | --- |
+| macOS arm64, cmux Nightly 2.0.0, app build 5207851683901 | Local interactive Codex, process waits, splits, tabs, no-focus launch, JSON inspection | No cloud or ordinary socket fallback |
+| Codex CLI 0.180.0 | Live profile with model, medium effort, fast tier and account alias | No provider-side tier guarantee or automatic session restart |
+| Claude Code 2.1.358 | Local help and mock argv for model, effort and permission mode | No live inference, hooks or account switching verified |
+| OpenCode 2.6.4 | Local help and mock directory launch | No live inference or hook verification. Interactive model flag unavailable |
+
+Secondary harness control depends on Nightly recognizing the selected harness and reporting an exact identity. Unsupported settings fail. Never infer successful delivery from launch alone.
+
+## Confirming interrupted work
+
+Run `worker wait RUN TASK` before reporting a long job. A send receipt can confirm a working turn while the job continues. If dispatch remains `sending` after an interrupted command, do not assume an idle prompt proves submission. Preserve the output and resolve the worker manually. For an unconfirmed submission, `worker report RUN TASK -file FILE -confirm-stopped` requires verified terminal exit. If identity cannot be verified, keep the reservation and use a separate run only after human reconciliation.
+
+Use Git with `git show-ref --exists` support to distinguish deleted branch refs from inconclusive Git failures. On an inconclusive probe, restore Git and repository access and repeat resume.
