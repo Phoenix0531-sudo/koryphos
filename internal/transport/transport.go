@@ -112,7 +112,7 @@ func Start(name, pane, placement, dir, harness string, argv []string) (Terminal,
 	}
 	if placement == "" || placement == "tab" {
 		if t.Pane != pane {
-			return t, errors.New("cmux start returned a different pane for tab placement")
+			return Terminal{Name: name, Status: "starting"}, errors.New("cmux start returned a different pane for tab placement")
 		}
 	}
 	switch {
@@ -251,7 +251,6 @@ func (c cli) inspect(t Terminal) (Terminal, error) {
 		return t, fmt.Errorf("incomplete or mismatched cmux show record for %q", t.ID)
 	}
 	t.Reply = row.Reply
-	t.Exit = record.ExitStatus
 	switch {
 	case !*record.Running || record.Lifecycle == "ended" || record.Lifecycle == "exited" || row.Status == "ended":
 		t.Status = "exited"
@@ -262,11 +261,14 @@ func (c cli) inspect(t Terminal) (Terminal, error) {
 	case starting:
 		t.Status = "starting"
 	}
+	if record.ExitStatus != nil || t.Status != "exited" {
+		t.Exit = record.ExitStatus
+	}
 	return t, nil
 }
 
-// Send submits text once to a freshly verified idle worker. On a cmux timeout,
-// an unknown status leaves submission pending. Inspect or Wait can refresh it.
+// Send submits text once to a freshly verified idle worker. A timeout returns
+// the worker identity with unknown status and the timeout error.
 func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	timeout, err := waitDuration(timeout)
 	if err != nil {
@@ -284,9 +286,9 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 		return t, fmt.Errorf("cannot send to cmux terminal %q in state %s", t.ID, t.Status)
 	}
 	out, err := c.json(timeout, text, "terminal", t.ID, "send", "--text", "-", "--wait", "idle", "--timeout", timeout.String())
-	if commandExit(err, 124) {
+	if commandExit(err, 124) || errors.Is(err, context.DeadlineExceeded) {
 		t.Status = "unknown"
-		return t, nil
+		return t, err
 	}
 	if err != nil {
 		t.Status = "unknown"

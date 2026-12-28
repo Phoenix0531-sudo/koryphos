@@ -2,9 +2,11 @@ package transport
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -200,6 +202,18 @@ func TestStartProvisionalOutcomes(t *testing.T) {
 	}
 }
 
+func TestStartRejectsWrongPaneForTabPlacement(t *testing.T) {
+	dir := t.TempDir()
+	argv := []string{"/usr/bin/env"}
+	step := startStep(dir, "tab", "ready", 0, argv)
+	step.Stdout = strings.Replace(step.Stdout, pane, "pane_other", 1)
+	useFake(t, step)
+	got, err := Start(name, pane, "tab", dir, "codex", argv)
+	if err == nil || got != (Terminal{Name: name, Status: "starting"}) {
+		t.Fatalf("Start = %+v, %v; want a provisional result without terminal identity and a placement error", got, err)
+	}
+}
+
 func TestInspectRejectsIdentityDisagreement(t *testing.T) {
 	row := listRow("idle")
 	wrongShow := show(true, "running", "")
@@ -267,8 +281,12 @@ func TestSendAndWaitWithPendingTimeout(t *testing.T) {
 		list(listRow("done")), show(true, "running", ""),
 	)
 	got, err := Send(worker(), prompt, 0)
-	if err != nil || got.Status != "unknown" || got.ID != id {
-		t.Fatalf("Send = %+v, %v; want a pending identity", got, err)
+	var exit *exec.ExitError
+	want := worker()
+	want.Status = "unknown"
+	want.Reply = "latest"
+	if !errors.As(err, &exit) || exit.ExitCode() != 124 || got != want {
+		t.Errorf("Send = %+v, %v; want %+v and exit 124", got, err, want)
 	}
 	got, err = Wait(got, 3*time.Second)
 	if err != nil || got.Status != "working" {
@@ -305,10 +323,15 @@ func TestSendReportsDialogRaisedAfterPreflight(t *testing.T) {
 }
 
 func TestInspectRetainsExitZero(t *testing.T) {
-	useFake(t, list(listRow("ended")), show(false, "exited", `,"exit_status":0`))
+	useFake(t, list(listRow("ended")), show(false, "exited", `,"exit_status":0`),
+		list(listRow("ended")), show(false, "exited", ""))
 	got, err := Inspect(worker())
 	if err != nil || got.Status != "exited" || got.Exit == nil || *got.Exit != 0 {
 		t.Fatalf("Inspect = %+v, %v; want exited with exit 0", got, err)
+	}
+	got, err = Inspect(got)
+	if err != nil || got.Status != "exited" || got.Exit == nil || *got.Exit != 0 {
+		t.Fatalf("Inspect without exit_status = %+v, %v; want exited with retained exit 0", got, err)
 	}
 }
 
