@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +18,7 @@ import (
 )
 
 func TestCommandContract(t *testing.T) {
-	f := fixture(t)
+	f := fixture(t, 3)
 	for _, command := range [][]string{{"help"}, {"version"}, {"init"}, {"profiles", "list"}} {
 		code, stdout, stderr := invoke(f.terminal, command...)
 		if code != 0 || !json.Valid([]byte(stdout)) || stderr != "" {
@@ -41,7 +43,7 @@ func TestCommandContract(t *testing.T) {
 }
 
 func TestDryRunDoesNotDiscloseOrLaunch(t *testing.T) {
-	f := fixture(t)
+	f := fixture(t, 3)
 	code, stdout, stderr := invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-model", "secret-model", "-dry-run")
 	if code != 0 || !strings.Contains(stdout, `"dry_run":true`) || strings.Contains(stdout+stderr, "secret") {
 		t.Fatalf("dry run = (%d, %q, %q)", code, stdout, stderr)
@@ -54,10 +56,24 @@ func TestDryRunDoesNotDiscloseOrLaunch(t *testing.T) {
 	if code == 0 || stdout != "" || !strings.Contains(stderr, "exec mode") {
 		t.Fatalf("exec = (%d, %q, %q)", code, stdout, stderr)
 	}
+	start := []string{"worker", "start", "run", "task", "-brief", f.brief, "-dry-run"}
+	for _, overrides := range [][]string{
+		{"-mode", "exec", "-worker-mode", "interactive"},
+		{"-worker-mode", "interactive", "-mode", "exec"},
+	} {
+		code, stdout, stderr := invoke(f.terminal, append(start, overrides...)...)
+		if code != 0 || !strings.Contains(stdout, `"mode":"interactive"`) || stderr != "" {
+			t.Errorf("mode override %v = (%d, %q, %q)", overrides, code, stdout, stderr)
+		}
+	}
+	code, stdout, stderr = invoke(f.terminal, append(start, "-mode", "interactive", "-worker-mode", "exec")...)
+	if code == 0 || stdout != "" || !strings.Contains(stderr, "exec mode") {
+		t.Errorf("effective worker exec = (%d, %q, %q)", code, stdout, stderr)
+	}
 }
 
 func TestStartReportReview(t *testing.T) {
-	f := fixture(t)
+	f := fixture(t, 3)
 	terminal := transport.Terminal{ID: "terminal", Tab: "tab", Pane: "pane", Status: "idle"}
 	f.terminal.start = func(_, pane, _, dir, _ string, argv []string) (transport.Terminal, error) {
 		task := mustTask(t, "task")
@@ -118,7 +134,15 @@ func TestStartReportReview(t *testing.T) {
 }
 
 func TestPendingAndConcurrentSend(t *testing.T) {
-	f := fixture(t)
+	t.Run("success", func(t *testing.T) { checkConcurrentSend(t, false) })
+	t.Run("timeout", func(t *testing.T) { checkConcurrentSend(t, true) })
+}
+
+func checkConcurrentSend(t *testing.T, timeout bool) {
+	t.Helper()
+	f := fixture(t, 1)
+	other := filepath.Join(filepath.Dir(f.repo), "other")
+	f.git(t, "worktree", "add", "-b", "other", other)
 	terminal := transport.Terminal{ID: "terminal", Workspace: "workspace", Status: "starting"}
 	f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
 		return terminal, nil
@@ -157,6 +181,7 @@ func TestPendingAndConcurrentSend(t *testing.T) {
 		return observed, nil
 	}
 	f.terminal.wait = echoWait
+	f.terminal.start = blockedTestWorker
 	entered, release := make(chan struct{}), make(chan struct{})
 	f.terminal.send = func(observed transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
 		select {
@@ -167,7 +192,10 @@ func TestPendingAndConcurrentSend(t *testing.T) {
 			close(entered)
 		}
 		<-release
-		return observed, context.DeadlineExceeded
+		if timeout {
+			return observed, context.DeadlineExceeded
+		}
+		return observed, nil
 	}
 	done := make(chan int, 1)
 	go func() {
@@ -181,9 +209,27 @@ func TestPendingAndConcurrentSend(t *testing.T) {
 		t.Fatal("first submission did not reach transport")
 	}
 	code, _, _ = invoke(f.terminal, "worker", "send", "run", "task", "-brief", f.brief)
+	if reportCode, _, stderr := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief); reportCode == 0 || !strings.Contains(stderr, "submission") {
+		t.Errorf("report during submission = (%d, %q)", reportCode, stderr)
+	}
+	if reportCode, _, _ := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped"); reportCode == 0 {
+		t.Error("confirmation accepted an idle terminal during submission")
+	}
+	if startCode, _, stderr := invoke(f.terminal, "worker", "start", "run", "other", "-brief", f.brief, "-tree", other); startCode == 0 || !strings.Contains(stderr, "concurrency limit") {
+		t.Errorf("independent start during submission = (%d, %q)", startCode, stderr)
+	}
 	close(release)
-	if first := <-done; code == 0 || first != 124 {
+	wantCode := 0
+	if timeout {
+		wantCode = 124
+	}
+	if first := <-done; code == 0 || first != wantCode {
 		t.Fatalf("concurrent/recovering sends returned %d and %d", code, first)
+	}
+	if !timeout {
+		mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief)
+		mustInvoke(t, f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief, "-tree", other)
+		return
 	}
 	mustInvoke(t, f.terminal, "resume", "run")
 	task := mustTask(t, "task")
@@ -191,10 +237,31 @@ func TestPendingAndConcurrentSend(t *testing.T) {
 	if err != nil || record.Dispatch != sending || task.State != "uncertain" {
 		t.Fatalf("resume discarded submission uncertainty: %+v (%v)", task, err)
 	}
+	if code, _, _ := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped"); code == 0 {
+		t.Error("confirmation accepted an idle terminal after timeout")
+	}
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		observed.Status, observed.ID = "exited", "unrelated-terminal"
+		return observed, nil
+	}
+	if code, _, _ := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped"); code == 0 {
+		t.Error("confirmation accepted the exit of a different terminal")
+	}
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		observed.Status = "exited"
+		return observed, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+	task = mustTask(t, "task")
+	record, err = recordedTerminal(task)
+	if err != nil || record.Status != "exited" || record.Dispatch != stopped || task.State != "reported" {
+		t.Fatalf("verified stop did not preserve exit and report: %+v, %+v (%v)", record, task, err)
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief, "-tree", other)
 }
 
 func TestResumeInterruptedLaunch(t *testing.T) {
-	f := fixture(t)
+	f := fixture(t, 3)
 	_, err := runs.Update("run", func(run *runs.Run) error {
 		return run.Reserve("crashed", f.repo, "brief", nil, json.RawMessage("{}"))
 	})
@@ -207,12 +274,118 @@ func TestResumeInterruptedLaunch(t *testing.T) {
 	}
 }
 
+func TestResumeStaleWorkerExit(t *testing.T) {
+	t.Run("submitted", func(t *testing.T) { checkStaleWorkerExit(t, false) })
+	t.Run("unconfirmed", func(t *testing.T) { checkStaleWorkerExit(t, true) })
+}
+
+func checkStaleWorkerExit(t *testing.T, timeout bool) {
+	t.Helper()
+	f := fixture(t, 1)
+	tree := filepath.Join(filepath.Dir(f.repo), "worker")
+	f.git(t, "worktree", "add", "-b", "worker", tree)
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = echoTerminal
+	f.terminal.wait = echoWait
+	f.terminal.send = func(observed transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		if timeout {
+			return observed, context.DeadlineExceeded
+		}
+		return observed, nil
+	}
+	wantCode, wantStaleFrom := 0, "active"
+	if timeout {
+		wantCode, wantStaleFrom = 124, "uncertain"
+	}
+	if code, _, stderr := invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-tree", tree); code != wantCode {
+		t.Fatalf("start = (%d, %q), want exit %d", code, stderr, wantCode)
+	}
+	f.git(t, "-C", tree, "switch", "-c", "different")
+	mustInvoke(t, f.terminal, "resume", "run")
+	before := mustTask(t, "task")
+	if before.State != "stale" || before.StaleFrom != wantStaleFrom || before.StaleReason == "" {
+		t.Fatalf("live worker did not become stale: %+v", before)
+	}
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		code := 3
+		observed.Status, observed.Exit = "exited", &code
+		return observed, nil
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	task := mustTask(t, "task")
+	record, err := recordedTerminal(task)
+	if err != nil || record.Status != "exited" || record.Exit == nil || *record.Exit != 3 ||
+		task.State != "stale" || task.StaleReason != before.StaleReason || task.Branch != before.Branch {
+		t.Fatalf("stale worker lost Git or exit evidence: %+v, %+v (%v)", task, record, err)
+	}
+	f.terminal.start = blockedTestWorker
+	if timeout {
+		if code, _, stderr := invoke(f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief); code == 0 || !strings.Contains(stderr, "concurrency limit") {
+			t.Fatalf("start before confirming stop = (%d, %q)", code, stderr)
+		}
+		f.terminal.inspect = func(transport.Terminal) (transport.Terminal, error) {
+			return transport.Terminal{}, errors.New("terminal is gone")
+		}
+		mustInvoke(t, f.terminal, "resume", "run")
+		mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+		task = mustTask(t, "task")
+		if task.State != "stale" || task.StaleReason != before.StaleReason || task.Report == "" {
+			t.Fatalf("confirming a stale worker's stop lost Git evidence or the report: %+v", task)
+		}
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief)
+}
+
+func TestResumeDoesNotReopenFailedWorker(t *testing.T) {
+	f := fixture(t, 1)
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = echoTerminal
+	f.terminal.wait = echoWait
+	f.terminal.send = func(observed transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return observed, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		code := 7
+		observed.Status, observed.Exit = "exited", &code
+		return observed, nil
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	exited := mustTask(t, "task")
+	if exited.State != "failed" {
+		t.Fatalf("worker did not fail after verified exit: %+v", exited)
+	}
+	f.terminal.start = blockedTestWorker
+	mustInvoke(t, f.terminal, "worker", "start", "run", "replacement", "-brief", f.brief)
+	f.terminal.inspect = func(observed transport.Terminal) (transport.Terminal, error) {
+		if observed.ID == "terminal" {
+			return transport.Terminal{}, errors.New("terminal is gone")
+		}
+		return observed, nil
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	task := mustTask(t, "task")
+	if task.State != "failed" || task.Blocker != exited.Blocker || !sameJSON(task.Terminal, exited.Terminal) {
+		t.Fatalf("missing terminal undid verified exit: %+v", task)
+	}
+	mustInvoke(t, f.terminal, "worker", "report", "run", "replacement", "-file", f.brief)
+	mustInvoke(t, f.terminal, "worker", "start", "run", "third", "-brief", f.brief)
+}
+
+func idleTestWorker(string, string, string, string, string, []string) (transport.Terminal, error) {
+	return transport.Terminal{ID: "terminal", Status: "idle"}, nil
+}
+
+func blockedTestWorker(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+	return transport.Terminal{ID: name, Status: "blocked"}, nil
+}
+
 type testFixture struct {
 	repo, brief, revision string
 	terminal              terminalAPI
 }
 
-func fixture(t *testing.T) testFixture {
+func fixture(t *testing.T, limit int) testFixture {
 	t.Helper()
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
@@ -244,7 +417,7 @@ func fixture(t *testing.T) testFixture {
 		t.Fatal(err)
 	}
 	t.Chdir(f.repo)
-	mustInvoke(t, f.terminal, "run", "create", "run", "-limit", "3")
+	mustInvoke(t, f.terminal, "run", "create", "run", "-limit", strconv.Itoa(limit))
 	return f
 }
 
@@ -290,7 +463,22 @@ func mustTask(t *testing.T, id string) *runs.Task {
 }
 
 func TestCmuxCommandFixture(t *testing.T) {
-	f := fixture(t)
+	for _, tc := range []struct {
+		name string
+		code int
+	}{
+		{"timeout", 124},
+		{"ambiguous diagnostic", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCmuxSendError(t, tc.code)
+		})
+	}
+}
+
+func checkCmuxSendError(t *testing.T, wantCode int) {
+	t.Helper()
+	f := fixture(t, 3)
 	file := filepath.Join(filepath.Dir(f.brief), "cmux-fixture")
 	const fake = `#!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -312,8 +500,11 @@ case "$2 $3" in
 			show) printf '{"id":"term_fixture","tab_id":"tab_fixture","running":true}\n' ;;
 			wait) exit 0 ;;
 			send)
-				/bin/cat > "$KORY_CLI_TEST_SUBMISSION"
-				exit 124
+				/bin/cat >> "$KORY_CLI_TEST_SUBMISSION"
+				if [ "$KORY_CLI_TEST_EXIT" = 1 ]; then
+					printf '%s\n' 'debug output mentioned agent.waiting_for_input after sending' >&2
+				fi
+				exit "$KORY_CLI_TEST_EXIT"
 				;;
 			*) exit 2 ;;
 		esac
@@ -327,10 +518,18 @@ esac
 	t.Setenv("CMUX_TUI_CLI", file)
 	t.Setenv("KORY_CLI_TEST_NAME", file+".name")
 	t.Setenv("KORY_CLI_TEST_SUBMISSION", file+".brief")
+	t.Setenv("KORY_CLI_TEST_EXIT", strconv.Itoa(wantCode))
 	mustInvoke(t, systemTerminal, "doctor")
 	code, stdout, stderr := invoke(systemTerminal, "worker", "start", "run", "task", "-brief", f.brief)
-	if code != 124 || stdout != "" || !strings.Contains(stderr, "pending") {
-		t.Fatalf("cmux send timeout = (%d, %q, %q)", code, stdout, stderr)
+	wantError := "pending"
+	if wantCode == 1 {
+		wantError = "submission is unconfirmed"
+	}
+	if code != wantCode || stdout != "" || !strings.Contains(stderr, wantError) {
+		t.Errorf("cmux send error = (%d, %q, %q), want exit %d and %q", code, stdout, stderr, wantCode, wantError)
+	}
+	if code, _, _ := invoke(systemTerminal, "worker", "send", "run", "task", "-brief", f.brief); code == 0 {
+		t.Error("ambiguous submission allowed a retry")
 	}
 	submission, err := os.ReadFile(file + ".brief")
 	if err != nil || string(submission) != "secret prompt\n" {
@@ -338,6 +537,6 @@ esac
 	}
 	record, err := recordedTerminal(mustTask(t, "task"))
 	if err != nil || record.Dispatch != sending || record.Status != "unknown" {
-		t.Fatalf("cmux send timeout lost uncertainty: %+v (%v)", record, err)
+		t.Fatalf("cmux send error lost uncertainty: %+v (%v)", record, err)
 	}
 }

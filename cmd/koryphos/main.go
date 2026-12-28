@@ -25,12 +25,13 @@ koryphos worker start RUN TASK -brief FILE [-tree DIR -profile NAME -after a,b -
 koryphos worker send RUN TASK -brief FILE
 koryphos worker wait RUN TASK [-timeout 30s]
 koryphos worker inspect RUN TASK
-koryphos worker report RUN TASK -file FILE
+koryphos worker report RUN TASK -file FILE [-confirm-stopped]
 koryphos worker review RUN TASK -revision SHA
 
 Worker start accepts invocation settings -harness, -model, -effort, -speed,
 -account, -sandbox, -skill, -workflow, -mode, -placement, -native-profile
-and -concurrency. Prefix any of these with -worker- for a worker override.`
+and -concurrency. Prefix any of these with -worker- for a worker override.
+After an unconfirmed send, report -confirm-stopped requires a verified terminal exit.`
 
 func main() {
 	os.Exit(execute(os.Args[1:], os.Stdout, os.Stderr, systemTerminal))

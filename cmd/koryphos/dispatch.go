@@ -33,6 +33,7 @@ const (
 	pending   = "pending"
 	sending   = "sending"
 	submitted = "submitted"
+	stopped   = "stopped"
 )
 
 type pendingTimeout struct {
@@ -170,12 +171,8 @@ func (c cli) dispatch(runID string, task *runs.Task, brief string) (*runs.Task, 
 
 	result, sendErr := c.terminal.send(ready, string(content), sendTimeout)
 	sendErr = verifyTerminal(ready, result, sendErr)
-	if sendErr != nil && sameTerminal(ready, result) && result.Status == "blocked" {
-		// The transport reports a blocked error when cmux refused the input.
-		record.Dispatch = pending
-		return recordSubmission(runID, claimed, record, result, nil)
-	}
 	if timedOut(sendErr) || (sendErr == nil && (result.Status == "unknown" || result.Status == "")) {
+		result.Status = "unknown"
 		_, err := recordSubmission(runID, claimed, record, result, sendErr)
 		return nil, errors.Join(pendingTimeout{task.ID}, err)
 	}
@@ -199,7 +196,14 @@ func recordSubmission(runID string, claimed *runs.Task, record terminalRecord, r
 			return errors.New("worker dispatch record changed during submission")
 		}
 		if sendErr == nil {
-			current.Terminal, current.Dispatch = result, record.Dispatch
+			current.Dispatch = record.Dispatch
+		}
+		if current.Status != "exited" {
+			if sendErr == nil {
+				current.Terminal = result
+			} else {
+				current.Status = "unknown"
+			}
 		}
 		applyObservation(task, current, sendErr)
 		return storeTerminal(task, current)
@@ -225,10 +229,14 @@ func sameJSON(a, b json.RawMessage) bool {
 }
 
 func recordObservation(runID string, previous *runs.Task, record terminalRecord, observed transport.Terminal, observationErr error) (*runs.Task, error) {
-	if observationErr == nil {
-		record.Terminal = observed
-	} else {
+	switch {
+	case record.Status == "exited":
+		// A later lookup cannot undo an exit verified for this identity.
+		observationErr = nil
+	case observationErr != nil:
 		record.Status = "unknown"
+	default:
+		record.Terminal = observed
 	}
 	return updateTask(runID, previous.ID, func(task *runs.Task) error {
 		if !sameSnapshot(task, previous) {
@@ -241,7 +249,16 @@ func recordObservation(runID string, previous *runs.Task, record terminalRecord,
 
 func applyObservation(task *runs.Task, record terminalRecord, observationErr error) {
 	switch task.State {
-	case "reported", "reviewed", "stale":
+	case "reported", "reviewed", "failed":
+		return
+	case "stale":
+		if observationErr == nil && record.Status == "exited" && record.Dispatch != sending {
+			switch task.StaleFrom {
+			case "reserved", "active", "uncertain", "blocked":
+				// Keep the Git evidence stale while releasing the stopped worker's slot.
+				task.StaleFrom = "failed"
+			}
+		}
 		return
 	}
 	switch {
