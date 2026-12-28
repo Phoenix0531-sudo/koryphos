@@ -203,7 +203,7 @@ func TestReconcileTransitiveStaleness(t *testing.T) {
 	}
 }
 
-func TestReconcileWithGitUnavailable(t *testing.T) {
+func TestReconcileWithInconclusiveGitProbe(t *testing.T) {
 	repo := testRepo(t)
 	r := testRun(t, repo, 1)
 	task := reserveTask(t, r.ID, "worker", repo)
@@ -213,16 +213,27 @@ func TestReconcileWithGitUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("Git unavailable", func(t *testing.T) {
-		t.Setenv("PATH", t.TempDir())
-		if _, err := Update(r.ID, (*Run).Reconcile); err == nil {
-			t.Error("reconciliation succeeded without Git")
-		}
-		after, err := os.ReadFile(ledger)
-		if err != nil || !bytes.Equal(after, before) {
-			t.Fatalf("failed reconciliation changed the ledger: %s, %v", after, err)
-		}
-	})
+	for _, tc := range []struct{ name, script string }{
+		{name: "Git unavailable"},
+		{name: "Git discovery failed", script: "#!/bin/sh\necho 'permission denied' >&2\nexit 128\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := t.TempDir()
+			if tc.script != "" {
+				if err := os.WriteFile(filepath.Join(path, "git"), []byte(tc.script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", path)
+			if _, err := Update(r.ID, (*Run).Reconcile); err == nil {
+				t.Error("reconciliation succeeded without checkout evidence")
+			}
+			after, err := os.ReadFile(ledger)
+			if err != nil || !bytes.Equal(after, before) {
+				t.Fatalf("failed reconciliation changed the ledger: %s, %v", after, err)
+			}
+		})
+	}
 
 	r = updateRun(t, r.ID, (*Run).Reconcile)
 	if task := r.Tasks[task.ID]; task.State != "reserved" || !task.holdsSlot() {
@@ -280,6 +291,71 @@ func TestCheckoutIdentityAndBranch(t *testing.T) {
 		return r.Reserve("detached", linked, "", nil, nil)
 	}); err == nil || !strings.Contains(err.Error(), "symbolic-ref") {
 		t.Fatalf("expected detached HEAD rejection, got %v", err)
+	}
+}
+
+func TestReconcileInvalidCheckout(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, repo, tree string)
+		reason string
+	}{
+		{
+			name: "orphan branch",
+			change: func(t *testing.T, _, tree string) {
+				testGit(t, tree, "switch", "--orphan", "scratch")
+			},
+			reason: "worktree or branch changed",
+		},
+		{
+			name: "unborn replacement repository",
+			change: func(t *testing.T, repo, tree string) {
+				testGit(t, repo, "worktree", "remove", tree)
+				if err := os.Mkdir(tree, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				testGit(t, tree, "init", "--initial-branch=worker")
+			},
+			reason: "belongs to Git repository",
+		},
+		{
+			name: "missing Git metadata",
+			change: func(t *testing.T, _, tree string) {
+				if err := os.Rename(filepath.Join(tree, ".git"), tree+".git-pointer"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			reason: "invalid Git checkout",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := testRepo(t)
+			tree := filepath.Join(t.TempDir(), "worker")
+			testGit(t, repo, "worktree", "add", "-b", "worker", tree)
+			r := testRun(t, repo, 2)
+			worker := reserveTask(t, r.ID, "worker", tree)
+			reviewTask(t, r.ID, worker.ID, worker.Start)
+			child := reserveTask(t, r.ID, "child", repo, worker.ID)
+			other := reserveTask(t, r.ID, "other", repo)
+
+			tc.change(t, repo, tree)
+			updateRun(t, r.ID, (*Run).Reconcile)
+			snapshot, err := Load(r.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task := snapshot.Tasks[worker.ID]; task.State != "stale" ||
+				task.StaleFrom != "reviewed" || !strings.Contains(task.StaleReason, tc.reason) ||
+				task.Reviewed != worker.Start || task.Report != "Report contents" {
+				t.Fatalf("invalid checkout did not retain stale review evidence: %+v", task)
+			}
+			if task := snapshot.Tasks[child.ID]; task.State != "stale" || !strings.Contains(task.StaleReason, tc.reason) {
+				t.Fatalf("invalid checkout did not make its dependent stale: %+v", task)
+			}
+			if task := snapshot.Tasks[other.ID]; task.State != "reserved" {
+				t.Fatalf("unrelated reservation changed: %+v", task)
+			}
+		})
 	}
 }
 
