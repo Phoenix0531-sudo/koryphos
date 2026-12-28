@@ -203,7 +203,7 @@ func TestReconcileTransitiveStaleness(t *testing.T) {
 	}
 }
 
-func TestReconcileWithGitUnavailable(t *testing.T) {
+func TestReconcileWithInconclusiveGitProbe(t *testing.T) {
 	repo := testRepo(t)
 	r := testRun(t, repo, 1)
 	task := reserveTask(t, r.ID, "worker", repo)
@@ -213,16 +213,27 @@ func TestReconcileWithGitUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("Git unavailable", func(t *testing.T) {
-		t.Setenv("PATH", t.TempDir())
-		if _, err := Update(r.ID, (*Run).Reconcile); err == nil {
-			t.Error("reconciliation succeeded without Git")
-		}
-		after, err := os.ReadFile(ledger)
-		if err != nil || !bytes.Equal(after, before) {
-			t.Fatalf("failed reconciliation changed the ledger: %s, %v", after, err)
-		}
-	})
+	for _, tc := range []struct{ name, script string }{
+		{name: "Git unavailable"},
+		{name: "Git discovery failed", script: "#!/bin/sh\necho 'permission denied' >&2\nexit 128\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := t.TempDir()
+			if tc.script != "" {
+				if err := os.WriteFile(filepath.Join(path, "git"), []byte(tc.script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", path)
+			if _, err := Update(r.ID, (*Run).Reconcile); err == nil {
+				t.Error("reconciliation succeeded without checkout evidence")
+			}
+			after, err := os.ReadFile(ledger)
+			if err != nil || !bytes.Equal(after, before) {
+				t.Fatalf("failed reconciliation changed the ledger: %s, %v", after, err)
+			}
+		})
+	}
 
 	r = updateRun(t, r.ID, (*Run).Reconcile)
 	if task := r.Tasks[task.ID]; task.State != "reserved" || !task.holdsSlot() {
@@ -306,6 +317,15 @@ func TestReconcileInvalidCheckout(t *testing.T) {
 				testGit(t, tree, "init", "--initial-branch=worker")
 			},
 			reason: "belongs to Git repository",
+		},
+		{
+			name: "missing Git metadata",
+			change: func(t *testing.T, _, tree string) {
+				if err := os.Rename(filepath.Join(tree, ".git"), tree+".git-pointer"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			reason: "invalid Git checkout",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

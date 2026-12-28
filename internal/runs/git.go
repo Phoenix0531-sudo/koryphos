@@ -40,6 +40,14 @@ func readCheckout(dir string) (checkout, error) {
 	}
 	top, err := git(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 128 {
+			// A checkout root needs a .git directory or a worktree pointer.
+			// A discovery error alone does not establish that it is gone.
+			if _, markerErr := os.Lstat(filepath.Join(dir, ".git")); errors.Is(markerErr, os.ErrNotExist) {
+				return checkout{}, fmt.Errorf("%w: %w", errInvalidCheckout, err)
+			}
+		}
 		return checkout{}, err
 	}
 	root, err := canonicalDir(top)
