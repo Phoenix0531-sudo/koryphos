@@ -81,7 +81,7 @@ func Create(id, repo string, limit int) (*Run, error) {
 	}
 	now := time.Now().UTC()
 	r := &Run{ID: id, Repo: common, Limit: limit, Tasks: make(map[string]*Task), CreatedAt: now, UpdatedAt: now, dir: dir}
-	if err := writeRun(dir, r); err != nil {
+	if err := writeRun(dir, r, os.Rename); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -102,6 +102,10 @@ func Load(id string) (*Run, error) {
 // Update serializes a read, change and commit with an exclusive per-run flock.
 // A callback error leaves the previous ledger visible.
 func Update(id string, change func(*Run) error) (*Run, error) {
+	return update(id, change, os.Rename)
+}
+
+func update(id string, change func(*Run) error, rename func(string, string) error) (*Run, error) {
 	if change == nil {
 		return nil, fmt.Errorf("run update requires a callback")
 	}
@@ -147,7 +151,7 @@ func Update(id string, change func(*Run) error) (*Run, error) {
 			task.UpdatedAt = now
 		}
 	}
-	if err := writeRun(dir, r); err != nil {
+	if err := writeRun(dir, r, rename); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -193,7 +197,7 @@ func readRun(dir, id string) (*Run, error) {
 	return r, nil
 }
 
-func writeRun(dir string, r *Run) error {
+func writeRun(dir string, r *Run, rename func(string, string) error) error {
 	file, err := os.CreateTemp(dir, ".run-*.tmp")
 	if err != nil {
 		return err
@@ -204,7 +208,7 @@ func writeRun(dir string, r *Run) error {
 	if err := finishFile(file, encoder.Encode(r)); err != nil {
 		return err
 	}
-	if err := os.Rename(file.Name(), filepath.Join(dir, ledgerName)); err != nil {
+	if err := rename(file.Name(), filepath.Join(dir, ledgerName)); err != nil {
 		return err
 	}
 	if err := syncDir(dir); err != nil {

@@ -342,20 +342,25 @@ func TestInterruptedUpdateHelper(t *testing.T) {
 	if run == "" {
 		return
 	}
-	_, err := Update(run, func(r *Run) error {
+	_, err := update(run, func(r *Run) error {
 		r.Tasks["stable"].State = "active"
-		if err := r.Reserve("interrupted", r.Tasks["stable"].Tree, "an unpublished brief", nil, nil); err != nil {
-			return err
+		return r.Reserve("interrupted", r.Tasks["stable"].Tree, "an unpublished brief", nil, nil)
+	}, func(from, to string) error {
+		if filepath.Dir(from) != filepath.Dir(to) || from == to || filepath.Base(to) != ledgerName {
+			t.Fatalf("expected same-directory publication from a temporary file, got %q to %q", from, to)
 		}
-		file, err := os.CreateTemp(r.dir, ".run-*.tmp")
+		draft, err := os.ReadFile(from)
 		if err != nil {
-			return err
+			t.Fatal(err)
 		}
-		_, err = file.WriteString("{\"id\":")
-		if err := finishFile(file, err); err != nil {
-			return err
+		var pending Run
+		if err := json.Unmarshal(draft, &pending); err != nil {
+			t.Fatal(err)
 		}
-		// Exit without unwinding Update or explicitly releasing its flock.
+		if pending.Tasks["interrupted"] == nil {
+			t.Fatal("publisher did not serialize the pending reservation")
+		}
+		// Exit before rename without unwinding the update or releasing its flock explicitly.
 		os.Exit(71)
 		return nil
 	})
@@ -379,8 +384,12 @@ func TestInterruptedUpdate(t *testing.T) {
 	if len(r.Tasks) != 1 || r.Tasks[stable.ID].State != "reserved" || r.Tasks[stable.ID].Brief != stable.Brief {
 		t.Fatalf("interrupted writer changed the published ledger: %+v", r.Tasks)
 	}
+	brief, err := os.ReadFile(stable.Brief)
+	if err != nil || string(brief) != "A private brief.\n" {
+		t.Fatalf("published brief after interruption = %q, %v", brief, err)
+	}
 	recovered := reserveTask(t, r.ID, "interrupted", repo)
-	brief, err := os.ReadFile(recovered.Brief)
+	brief, err = os.ReadFile(recovered.Brief)
 	if err != nil || string(brief) != "A private brief.\n" || recovered.Attempt != 1 {
 		t.Fatalf("recovered brief = %q, %v, attempt %d", brief, err, recovered.Attempt)
 	}
