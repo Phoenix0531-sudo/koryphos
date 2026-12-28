@@ -3,10 +3,12 @@ package profile
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"syscall"
 
 	"github.com/BurntSushi/toml"
 )
@@ -160,12 +162,40 @@ func readUserConfig() (config, error) {
 }
 
 func readConfig(path string, project bool) (config, error) {
-	data, err := os.ReadFile(path)
+	const maxConfigSize = 1 << 20
+	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
 		return config{}, nil
 	}
 	if err != nil {
 		return config{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return config{}, fmt.Errorf("%s: config must be a regular file", path)
+	}
+
+	// A replacement FIFO must not block open between Stat and OpenFile.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if os.IsNotExist(err) {
+		return config{}, nil
+	}
+	if err != nil {
+		return config{}, err
+	}
+	defer file.Close()
+	info, err = file.Stat()
+	if err != nil {
+		return config{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return config{}, fmt.Errorf("%s: config must be a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxConfigSize+1))
+	if err != nil {
+		return config{}, err
+	}
+	if len(data) > maxConfigSize {
+		return config{}, fmt.Errorf("%s: config exceeds %d bytes", path, maxConfigSize)
 	}
 	var cfg config
 	meta, err := toml.Decode(string(data), &cfg)

@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func testConfig(t *testing.T) (root, user, project string) {
@@ -90,6 +92,44 @@ func TestUserConfigHomeFallback(t *testing.T) {
 	got, err := Resolve(root, "", Settings{}, Settings{})
 	if err != nil || got.Concurrency != 9 {
 		t.Fatalf("Resolve = %+v, %v", got, err)
+	}
+}
+
+func TestConfigRejectsSymlinkToFIFO(t *testing.T) {
+	root, _, project := testConfig(t)
+	fifo := filepath.Join(t.TempDir(), "config-pipe")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(fifo, project); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := List(root)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "regular file") {
+			t.Fatalf("List error = %v; want a regular-file error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("List blocked on a FIFO with no writer")
+	}
+}
+
+func TestConfigSizeLimit(t *testing.T) {
+	root, _, project := testConfig(t)
+	const maxSize = 1 << 20
+	content := "#" + strings.Repeat("x", maxSize-1)
+	writeFile(t, project, content, 0600)
+	if _, err := List(root); err != nil {
+		t.Fatalf("List rejected config at the size limit: %v", err)
+	}
+	writeFile(t, project, content+"x", 0600)
+	if _, err := List(root); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("List error = %v; want a size-limit error", err)
 	}
 }
 
