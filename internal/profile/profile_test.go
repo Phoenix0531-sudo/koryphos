@@ -341,3 +341,11 @@ func TestCommandRejectsUnsupportedSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestUnavailableHarness(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if _, err := Command(Settings{Harness: "claude"}, dir, ""); err == nil {
+		t.Fatal("missing harness accepted")
+	}
+}

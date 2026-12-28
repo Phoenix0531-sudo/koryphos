@@ -319,6 +319,13 @@ func TestReconcileInvalidCheckout(t *testing.T) {
 			reason: "belongs to Git repository",
 		},
 		{
+			name: "deleted branch ref",
+			change: func(t *testing.T, _, tree string) {
+				testGit(t, tree, "update-ref", "-d", "refs/heads/worker")
+			},
+			reason: "missing branch ref",
+		},
+		{
 			name: "missing Git metadata",
 			change: func(t *testing.T, _, tree string) {
 				if err := os.Rename(filepath.Join(tree, ".git"), tree+".git-pointer"); err != nil {

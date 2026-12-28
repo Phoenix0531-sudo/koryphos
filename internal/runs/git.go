@@ -84,6 +84,13 @@ func readCheckout(dir string) (checkout, error) {
 	if currentRef != ref {
 		return actual, fmt.Errorf("HEAD changed in %q from %q to %q during Git probe", root, ref, currentRef)
 	}
+	if headErr != nil {
+		_, probe := git(root, "show-ref", "--exists", ref)
+		var exit *exec.ExitError
+		if errors.As(probe, &exit) && exit.ExitCode() == 2 {
+			headErr = fmt.Errorf("%w: missing branch ref %s", errInvalidCheckout, ref)
+		}
+	}
 	actual.branch = branch
 	actual.head = head
 	return actual, headErr

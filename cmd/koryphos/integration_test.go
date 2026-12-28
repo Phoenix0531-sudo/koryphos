@@ -87,3 +87,19 @@ esac
 		t.Fatal(err, string(data))
 	}
 }
+
+func TestFailedLaunchStaysReserved(t *testing.T) {
+	f := fixture(t, 1)
+	t.Setenv("CMUX_TUI_CLI", filepath.Join(t.TempDir(), "missing"))
+	start := []string{"worker", "start", "run", "failed", "-brief", f.brief}
+	if code, _, _ := invoke(systemTerminal, start...); code == 0 {
+		t.Fatal("missing cmux accepted")
+	}
+	mustInvoke(t, systemTerminal, "resume", "run")
+	if task := mustTask(t, "failed"); task.State != "uncertain" || task.Attempt != 1 {
+		t.Fatalf("lost launch reservation %+v", task)
+	}
+	if code, _, _ := invoke(systemTerminal, start...); code == 0 {
+		t.Fatal("duplicate launch accepted")
+	}
+}

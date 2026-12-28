@@ -248,7 +248,7 @@ func (e *gitEvidence) checkout(tree string) (checkout, error) {
 
 func (e *gitEvidence) taskCheckout(task *Task) (checkout, error) {
 	actual, err := e.checkout(task.Tree)
-	if err != nil && !errors.Is(err, errCheckoutProbe) {
+	if err != nil && !errors.Is(err, errCheckoutProbe) && actual.common != e.run.Repo {
 		return checkout{}, err
 	}
 	if (actual.root != "" && task.Tree != actual.root) ||
