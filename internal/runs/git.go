@@ -1,12 +1,16 @@
 package runs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
+
+var errInvalidCheckout = errors.New("invalid Git checkout")
 
 type checkout struct {
 	root   string
@@ -24,6 +28,16 @@ func commonDir(dir string) (string, error) {
 }
 
 func readCheckout(dir string) (checkout, error) {
+	info, err := os.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return checkout{}, fmt.Errorf("%w: %w", errInvalidCheckout, err)
+	}
+	if err != nil {
+		return checkout{}, err
+	}
+	if !info.IsDir() {
+		return checkout{}, fmt.Errorf("%w: %q is not a directory", errInvalidCheckout, dir)
+	}
 	top, err := git(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return checkout{}, err
@@ -38,11 +52,15 @@ func readCheckout(dir string) (checkout, error) {
 	}
 	ref, err := git(root, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return checkout{}, fmt.Errorf("%w: %w", errInvalidCheckout, err)
+		}
 		return checkout{}, err
 	}
 	branch, ok := strings.CutPrefix(ref, "refs/heads/")
 	if !ok || branch == "" {
-		return checkout{}, fmt.Errorf("HEAD in %q is not a local branch", root)
+		return checkout{}, fmt.Errorf("%w: HEAD in %q is not a local branch", errInvalidCheckout, root)
 	}
 	head, err := git(root, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {

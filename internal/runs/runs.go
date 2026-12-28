@@ -3,6 +3,7 @@ package runs
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -170,7 +171,8 @@ func (r *Run) Review(id, revision string) error {
 }
 
 // Reconcile marks tasks stale when their Git or dependency evidence no longer
-// holds. It preserves reports, references, and reviewed revisions.
+// holds. It preserves reports, references, and reviewed revisions. An
+// inconclusive Git probe aborts reconciliation before any tasks are changed.
 func (r *Run) Reconcile() error {
 	if err := validateRun(r, r.ID); err != nil {
 		return err
@@ -189,6 +191,9 @@ func (r *Run) Reconcile() error {
 			if err == nil {
 				err = evidence.dependencies(task)
 			}
+		}
+		if errors.Is(err, errCheckoutProbe) {
+			return fmt.Errorf("reconcile task %q: %w", task.ID, err)
 		}
 		if err != nil {
 			stale[task] = err
@@ -209,6 +214,8 @@ type checkoutResult struct {
 	err   error
 }
 
+var errCheckoutProbe = errors.New("could not verify Git checkout")
+
 type gitEvidence struct {
 	run       *Run
 	checkouts map[string]checkoutResult
@@ -225,7 +232,9 @@ func (e *gitEvidence) checkout(tree string) (checkout, error) {
 	result, ok := e.checkouts[tree]
 	if !ok {
 		result.value, result.err = readCheckout(tree)
-		if result.err == nil && result.value.common != e.run.Repo {
+		if result.err != nil && !errors.Is(result.err, errInvalidCheckout) {
+			result.err = fmt.Errorf("%w: %w", errCheckoutProbe, result.err)
+		} else if result.err == nil && result.value.common != e.run.Repo {
 			result.err = fmt.Errorf("worktree %q belongs to Git repository %q, expected %q", tree, result.value.common, e.run.Repo)
 		}
 		e.checkouts[tree] = result

@@ -1,6 +1,7 @@
 package runs
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -199,6 +200,38 @@ func TestReconcileTransitiveStaleness(t *testing.T) {
 	r = updateRun(t, r.ID, (*Run).Reconcile)
 	if len(r.Tasks) != 3 || r.Tasks[third.ID].State != "stale" {
 		t.Fatal("reconciliation retried or reset a task")
+	}
+}
+
+func TestReconcileWithGitUnavailable(t *testing.T) {
+	repo := testRepo(t)
+	r := testRun(t, repo, 1)
+	task := reserveTask(t, r.ID, "worker", repo)
+	ledger := filepath.Join(r.dir, ledgerName)
+	before, err := os.ReadFile(ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("Git unavailable", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		if _, err := Update(r.ID, (*Run).Reconcile); err == nil {
+			t.Error("reconciliation succeeded without Git")
+		}
+		after, err := os.ReadFile(ledger)
+		if err != nil || !bytes.Equal(after, before) {
+			t.Fatalf("failed reconciliation changed the ledger: %s, %v", after, err)
+		}
+	})
+
+	r = updateRun(t, r.ID, (*Run).Reconcile)
+	if task := r.Tasks[task.ID]; task.State != "reserved" || !task.holdsSlot() {
+		t.Fatalf("reconciliation after restoring Git lost the reservation: %+v", task)
+	}
+	if _, err := Update(r.ID, func(r *Run) error {
+		return r.Reserve("second", repo, "", nil, nil)
+	}); err == nil || !strings.Contains(err.Error(), "concurrency limit") {
+		t.Fatalf("expected the original reservation to occupy the slot, got %v", err)
 	}
 }
 
