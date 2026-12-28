@@ -303,6 +303,17 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 		return t, fmt.Errorf("cannot send to cmux terminal %q in state %s", t.ID, t.Status)
 	}
 	out, err := c.json(timeout, text, "terminal", t.ID, "send", "--text", "-", "--wait", "idle", "--timeout", timeout.String())
+	var receipt struct {
+		Terminal, Status string
+		Sent             bool
+		TimedOut         bool `json:"timed_out"`
+	}
+	confirmed := json.Unmarshal(out, &receipt) == nil && receipt.Sent && receipt.Terminal == t.ID
+	// Nightly can acknowledge submission before its wait for idle expires.
+	if commandExit(err, 124) && confirmed && receipt.TimedOut && receipt.Status == "working" {
+		t.Status = "working"
+		return t, nil
+	}
 	if commandExit(err, 124) || errors.Is(err, context.DeadlineExceeded) {
 		t.Status = "unknown"
 		return t, err
@@ -313,6 +324,10 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 			t.Status = "blocked"
 		}
 		return t, fmt.Errorf("cmux send to %q: %w", t.ID, err)
+	}
+	if !confirmed {
+		t.Status = "unknown"
+		return t, errors.New("cmux did not confirm submission to the expected terminal")
 	}
 	return c.inspect(t)
 }
