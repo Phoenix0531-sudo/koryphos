@@ -46,36 +46,39 @@ func readCheckout(dir string) (checkout, error) {
 	if err != nil {
 		return checkout{}, err
 	}
+	// Retain confirmed facts even if a later probe is inconclusive.
+	actual := checkout{root: root}
 	common, err := commonDir(root)
 	if err != nil {
-		return checkout{}, err
+		return actual, err
 	}
+	actual.common = common
 	ref, err := git(root, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == 1 {
-			return checkout{}, fmt.Errorf("%w: %w", errInvalidCheckout, err)
+			return actual, fmt.Errorf("%w: %w", errInvalidCheckout, err)
 		}
-		return checkout{}, err
+		return actual, err
 	}
 	branch, ok := strings.CutPrefix(ref, "refs/heads/")
 	if !ok || branch == "" {
-		return checkout{}, fmt.Errorf("%w: HEAD in %q is not a local branch", errInvalidCheckout, root)
+		return actual, fmt.Errorf("%w: HEAD in %q is not a local branch", errInvalidCheckout, root)
 	}
 	// Read the exact branch ref so a checkout switch cannot substitute the
-	// other branch's revision between the two probes.
-	head, err := git(root, "show-ref", "--verify", "--hash", ref)
-	if err != nil {
-		return checkout{}, err
-	}
+	// other branch's revision between the two probes. Confirm the branch even
+	// if it has no revision yet.
+	head, headErr := git(root, "show-ref", "--verify", "--hash", ref)
 	currentRef, err := git(root, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil {
-		return checkout{}, err
+		return actual, err
 	}
 	if currentRef != ref {
-		return checkout{}, fmt.Errorf("HEAD changed in %q from %q to %q during Git probe", root, ref, currentRef)
+		return actual, fmt.Errorf("HEAD changed in %q from %q to %q during Git probe", root, ref, currentRef)
 	}
-	return checkout{root: root, common: common, branch: branch, head: head}, nil
+	actual.branch = branch
+	actual.head = head
+	return actual, headErr
 }
 
 func canonicalDir(path string) (string, error) {

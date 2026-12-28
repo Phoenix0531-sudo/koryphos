@@ -232,10 +232,10 @@ func (e *gitEvidence) checkout(tree string) (checkout, error) {
 	result, ok := e.checkouts[tree]
 	if !ok {
 		result.value, result.err = readCheckout(tree)
-		if result.err != nil && !errors.Is(result.err, errInvalidCheckout) {
-			result.err = fmt.Errorf("%w: %w", errCheckoutProbe, result.err)
-		} else if result.err == nil && result.value.common != e.run.Repo {
+		if result.value.common != "" && result.value.common != e.run.Repo {
 			result.err = fmt.Errorf("worktree %q belongs to Git repository %q, expected %q", tree, result.value.common, e.run.Repo)
+		} else if result.err != nil && !errors.Is(result.err, errInvalidCheckout) {
+			result.err = fmt.Errorf("%w: %w", errCheckoutProbe, result.err)
 		}
 		e.checkouts[tree] = result
 	}
@@ -244,13 +244,14 @@ func (e *gitEvidence) checkout(tree string) (checkout, error) {
 
 func (e *gitEvidence) taskCheckout(task *Task) (checkout, error) {
 	actual, err := e.checkout(task.Tree)
-	if err != nil {
+	if err != nil && !errors.Is(err, errCheckoutProbe) {
 		return checkout{}, err
 	}
-	if task.Tree != actual.root || task.Branch != actual.branch {
+	if (actual.root != "" && task.Tree != actual.root) ||
+		(actual.branch != "" && task.Branch != actual.branch) {
 		return checkout{}, fmt.Errorf("task %q worktree or branch changed (found %q on %q)", task.ID, actual.root, actual.branch)
 	}
-	return actual, nil
+	return actual, err
 }
 
 func (e *gitEvidence) dependencies(task *Task) error {

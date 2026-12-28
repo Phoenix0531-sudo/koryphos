@@ -283,6 +283,62 @@ func TestCheckoutIdentityAndBranch(t *testing.T) {
 	}
 }
 
+func TestReconcileInvalidCheckout(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, repo, tree string)
+		reason string
+	}{
+		{
+			name: "orphan branch",
+			change: func(t *testing.T, _, tree string) {
+				testGit(t, tree, "switch", "--orphan", "scratch")
+			},
+			reason: "worktree or branch changed",
+		},
+		{
+			name: "unborn replacement repository",
+			change: func(t *testing.T, repo, tree string) {
+				testGit(t, repo, "worktree", "remove", tree)
+				if err := os.Mkdir(tree, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				testGit(t, tree, "init", "--initial-branch=worker")
+			},
+			reason: "belongs to Git repository",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := testRepo(t)
+			tree := filepath.Join(t.TempDir(), "worker")
+			testGit(t, repo, "worktree", "add", "-b", "worker", tree)
+			r := testRun(t, repo, 2)
+			worker := reserveTask(t, r.ID, "worker", tree)
+			reviewTask(t, r.ID, worker.ID, worker.Start)
+			child := reserveTask(t, r.ID, "child", repo, worker.ID)
+			other := reserveTask(t, r.ID, "other", repo)
+
+			tc.change(t, repo, tree)
+			updateRun(t, r.ID, (*Run).Reconcile)
+			snapshot, err := Load(r.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task := snapshot.Tasks[worker.ID]; task.State != "stale" ||
+				task.StaleFrom != "reviewed" || !strings.Contains(task.StaleReason, tc.reason) ||
+				task.Reviewed != worker.Start || task.Report != "Report contents" {
+				t.Fatalf("invalid checkout did not retain stale review evidence: %+v", task)
+			}
+			if task := snapshot.Tasks[child.ID]; task.State != "stale" || !strings.Contains(task.StaleReason, tc.reason) {
+				t.Fatalf("invalid checkout did not make its dependent stale: %+v", task)
+			}
+			if task := snapshot.Tasks[other.ID]; task.State != "reserved" {
+				t.Fatalf("unrelated reservation changed: %+v", task)
+			}
+		})
+	}
+}
+
 func TestReviewRejectsBranchSwitchDuringProbe(t *testing.T) {
 	repo := testRepo(t)
 	r := testRun(t, repo, 1)
