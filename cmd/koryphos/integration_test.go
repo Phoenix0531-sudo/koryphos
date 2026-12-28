@@ -39,11 +39,14 @@ case "$2 $3" in
  echo "$@" > arguments
  printf '{"name":"%s","terminal_id":"term_here","workspace_id":"ws_here","pane_id":"pane_here","tab_id":"tab_here","state":"ready"}\n' "$4";;
 "terminal list")
- printf '[{"name":"%s","harness":"codex","terminal":"term_here","workspace_id":"ws_here","pane_id":"pane_here","tab_id":"tab_here","status":"idle"}]\n' "$(cat name)";;
+ if [ -f sent ] && [ -f disappear ]; then mv disappear hidden; echo '[]'; exit 0; fi
+ if [ -f ready ] && [ -f refuse ]; then status=blocked; else status=idle; fi
+ if [ -f waited ]; then touch ready; fi
+ printf '[{"name":"%s","harness":"codex","terminal":"term_here","workspace_id":"ws_here","pane_id":"pane_here","tab_id":"tab_here","status":"%s"}]\n' "$(cat name)" "$status";;
 "terminal term_here")
  case "$4" in
  show) echo '{"id":"term_here","tab_id":"tab_here","running":true,"lifecycle":"running"}';;
- wait) echo '{"state":"idle"}';;
+ wait) touch waited; echo '{"state":"idle"}';;
  send) cat >> sent; echo '{"state":"idle","sent":true,"terminal":"term_here"}';;
  *) exit 2;;
  esac;;
@@ -65,7 +68,20 @@ esac
 	if !strings.Contains(preview, "chosen") || !strings.Contains(preview, "medium") {
 		t.Fatal(preview)
 	}
-	call(start...)
+	write("refuse", "")
+	invoke(systemTerminal, start...)
+	if !strings.Contains(call("status", "local"), `"dispatch":"pending"`) {
+		t.Error("verified refusal lost the original brief")
+	}
+	if err := os.Rename("refuse", "resolved"); err != nil {
+		t.Fatal(err)
+	}
+	write("disappear", "")
+	call("resume", "local")
+	invoke(systemTerminal, "worker", "send", "local", "test", "-brief", "brief")
+	if !strings.Contains(call("status", "local"), `"dispatch":"submitted"`) {
+		t.Error("lost acknowledged submission")
+	}
 	call("resume", "local")
 	data, err := os.ReadFile("sent")
 	if err != nil || string(data) != "MANAGER: DONE" {

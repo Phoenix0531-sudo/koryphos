@@ -171,19 +171,22 @@ func (c cli) dispatch(runID string, task *runs.Task, brief string) (*runs.Task, 
 
 	result, sendErr := c.terminal.send(ready, string(content), sendTimeout)
 	sendErr = verifyTerminal(ready, result, sendErr)
-	if sendErr != nil && !timedOut(sendErr) && result.Status == "exited" && sameTerminal(ready, result) {
-		// Send can return a verified exit with an error when its preflight rejects the worker.
-		record.Dispatch = stopped
+	if sameTerminal(ready, result) && (errors.Is(sendErr, transport.ErrNotSent) || errors.Is(sendErr, transport.ErrSubmitted)) {
+		record.Dispatch = pending
+		if errors.Is(sendErr, transport.ErrSubmitted) {
+			record.Dispatch = submitted
+		} else if result.Status == "exited" {
+			record.Dispatch = stopped
+		}
 		_, err := recordSubmission(runID, claimed, record, result, nil)
 		return nil, errors.Join(sendErr, err)
 	}
-	if timedOut(sendErr) || (sendErr == nil && (result.Status == "unknown" || result.Status == "")) {
-		result.Status = "unknown"
-		_, err := recordSubmission(runID, claimed, record, result, sendErr)
-		return nil, errors.Join(pendingTimeout{task.ID}, err)
-	}
 	if sendErr == nil {
 		record.Dispatch = submitted
+	}
+	if timedOut(sendErr) {
+		_, err := recordSubmission(runID, claimed, record, result, sendErr)
+		return nil, errors.Join(pendingTimeout{task.ID}, err)
 	}
 	saved, err := recordSubmission(runID, claimed, record, result, sendErr)
 	if sendErr != nil {

@@ -284,23 +284,29 @@ func (c cli) inspect(t Terminal) (Terminal, error) {
 	return t, nil
 }
 
+// Only these outcomes establish delivery when Send also returns an error.
+var (
+	ErrNotSent   = errors.New("brief not sent")
+	ErrSubmitted = errors.New("brief submitted but status unavailable")
+)
+
 // Send submits text once to a freshly verified idle worker. A timeout returns
 // the worker identity with unknown status and the timeout error.
 func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	timeout, err := waitDuration(timeout)
 	if err != nil {
-		return t, err
+		return t, errors.Join(ErrNotSent, err)
 	}
 	c, err := nightly()
 	if err != nil {
-		return t, err
+		return t, errors.Join(ErrNotSent, err)
 	}
 	t, err = c.inspect(t)
 	if err != nil {
-		return t, err
+		return t, errors.Join(ErrNotSent, err)
 	}
 	if t.Status != "idle" {
-		return t, fmt.Errorf("cannot send to cmux terminal %q in state %s", t.ID, t.Status)
+		return t, fmt.Errorf("%w: cmux terminal %q in state %s", ErrNotSent, t.ID, t.Status)
 	}
 	out, err := c.json(timeout, text, "terminal", t.ID, "send", "--text", "-", "--wait", "idle", "--timeout", durationArg(timeout))
 	var receipt struct {
@@ -310,9 +316,13 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	}
 	confirmed := json.Unmarshal(out, &receipt) == nil && receipt.Sent && receipt.Terminal == t.ID
 	// Nightly can acknowledge submission before its wait for idle expires.
-	if commandExit(err, 124) && confirmed && receipt.TimedOut && receipt.Status == "working" {
-		t.Status = "working"
-		return t, nil
+	if commandExit(err, 124) && confirmed && receipt.TimedOut {
+		t.Status = receipt.Status
+		if t.Status == "working" || t.Status == "blocked" {
+			return t, nil
+		}
+		t.Status = "unknown"
+		return t, errors.Join(ErrSubmitted, err)
 	}
 	if commandExit(err, 124) || errors.Is(err, context.DeadlineExceeded) {
 		t.Status = "unknown"
@@ -321,6 +331,7 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	if err != nil {
 		t.Status = "unknown"
 		if hasErrorCode(out, err, "agent.waiting_for_input") {
+			err = errors.Join(ErrNotSent, err)
 			t.Status = "blocked"
 		}
 		return t, fmt.Errorf("cmux send to %q: %w", t.ID, err)
@@ -329,7 +340,11 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 		t.Status = "unknown"
 		return t, errors.New("cmux did not confirm submission to the expected terminal")
 	}
-	return c.inspect(t)
+	t, err = c.inspect(t)
+	if err != nil {
+		return t, errors.Join(ErrSubmitted, err)
+	}
+	return t, nil
 }
 
 // Wait waits for a verified worker to reach idle and refreshes its status.

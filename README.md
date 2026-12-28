@@ -4,7 +4,7 @@ Koryphos lets a coding agent supervise local workers in visible cmux terminals o
 
 ## Install from a checkout
 
-Use Go 1.24 or newer, Git, a running cmux Nightly with local automation access and a signed-in Codex CLI on PATH. The ordinary cmux 0.65 CLI uses a different protocol. Set `CMUX_TUI_CLI` to the absolute Nightly CLI path if it differs from the bundled location.
+Use Go 1.24 or newer, Git with `git show-ref --exists`, a running cmux Nightly with local automation access and a signed-in Codex CLI on PATH. The ordinary cmux 0.65 CLI uses a different protocol. Set `CMUX_TUI_CLI` to the absolute Nightly CLI path if it differs from the bundled location.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
