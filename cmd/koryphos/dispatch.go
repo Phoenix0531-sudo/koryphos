@@ -423,6 +423,9 @@ func (c cli) wait(runID, taskID string, timeout time.Duration) (*runs.Task, erro
 	if err != nil {
 		return nil, err
 	}
+	if task.State == "retired" {
+		return nil, fmt.Errorf("task %q is retired", taskID)
+	}
 	record, err := recordedTerminal(task)
 	if err != nil {
 		if task.State == "uncertain" {
@@ -582,6 +585,9 @@ func (c cli) resume(runID string) (*runs.Run, error) {
 	sort.Strings(ids)
 	for _, id := range ids {
 		task := run.Tasks[id]
+		if task.State == "retired" {
+			continue
+		}
 		record, err := recordedTerminal(task)
 		if err != nil {
 			if _, err := markUnrecorded(runID, task); err != nil {

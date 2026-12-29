@@ -141,6 +141,34 @@ func TestRetireEvidence(t *testing.T) {
 	}
 }
 
+func TestWaitRejectsRetiredWorker(t *testing.T) {
+	for _, dispatch := range []string{pending, submitted} {
+		t.Run(dispatch, func(t *testing.T) {
+			var f testFixture
+			if dispatch == pending {
+				f = fixture(t, 1)
+				f.terminal.start = blockedTestWorker
+				checkWorkerResult(t, f.terminal, 3, "task", "dialog", "worker", "start", "run", "task", "-brief", f.brief)
+				f.terminal.inspect = sample{state: "idle", seq: "11"}.observe
+			} else {
+				f = submittedFixture(t)
+				f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+			}
+			mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "worker stopped")
+			before := mustTask(t, "task")
+			observe := f.terminal.inspect
+			f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+				t.Error("wait inspected a retired worker")
+				return observe(terminal, pending)
+			}
+			requireCLIError(t, f.terminal, `task "task" is retired`, "worker", "wait", "run", "task", "-timeout", "1ns")
+			if after := mustTask(t, "task"); !sameSnapshot(after, before) {
+				t.Fatalf("wait changed retired worker: %+v", after)
+			}
+		})
+	}
+}
+
 func TestReportAfterTerminalCloses(t *testing.T) {
 	for _, stage := range []string{"unfinished", "finished", "reported", "reviewed"} {
 		t.Run(stage, func(t *testing.T) {
