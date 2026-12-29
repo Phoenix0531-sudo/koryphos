@@ -11,41 +11,41 @@ type Handoff struct {
 	Paths []string `json:"paths"`
 }
 
-func (r *Run) readHandoff(ref string) (string, *Handoff, error) {
+func (r *Run) readHandoff(ref string) (string, string, *Handoff, error) {
 	if ref == "" {
-		return "", nil, nil
+		return "", "", nil, nil
 	}
 	runID, taskID, qualified := strings.Cut(ref, "/")
 	if !qualified {
 		runID, taskID = r.ID, ref
 	}
 	if err := checkName(taskID); err != nil {
-		return "", nil, fmt.Errorf("invalid replacement %q: %w", ref, err)
+		return "", "", nil, fmt.Errorf("invalid replacement %q: %w", ref, err)
 	}
 	source := r
 	if runID != r.ID {
 		var err error
 		source, err = Load(runID)
 		if err != nil {
-			return "", nil, fmt.Errorf("read replacement run %q: %w", runID, err)
+			return "", "", nil, fmt.Errorf("read replacement run %q: %w", runID, err)
 		}
 		if !samePath(source.Repo, r.Repo) {
-			return "", nil, fmt.Errorf("replacement run %q belongs to a different Git repository", runID)
+			return "", "", nil, fmt.Errorf("replacement run %q belongs to a different Git repository", runID)
 		}
 	}
 	task := source.Tasks[taskID]
 	if task == nil {
-		return "", nil, fmt.Errorf("unknown replacement task %q in run %q", taskID, runID)
+		return "", "", nil, fmt.Errorf("unknown replacement task %q in run %q", taskID, runID)
 	}
 	if task.holdsSlot() {
-		return "", nil, worktreeHolder(runID, task)
+		return "", "", nil, worktreeHolder(runID, task)
 	}
 	ref = runID + "/" + taskID
 	handoff, err := snapshotHandoff(task.Tree, r.Repo)
 	if err != nil {
-		return "", nil, fmt.Errorf("read handoff from %q: %w", ref, err)
+		return "", "", nil, fmt.Errorf("read handoff from %q: %w", ref, err)
 	}
-	return ref, handoff, nil
+	return ref, task.Objective, handoff, nil
 }
 
 func snapshotHandoff(tree, repo string) (*Handoff, error) {

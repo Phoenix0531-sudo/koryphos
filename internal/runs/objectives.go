@@ -16,19 +16,9 @@ type ExtraRound struct {
 	Reason string `json:"reason"`
 }
 
-func (r *Run) taskObjective(id, reviews, replaces string) (string, error) {
-	objective := r.ID + "/" + id
-	if replaces != "" {
-		runID, taskID, _ := strings.Cut(replaces, "/")
-		source := r
-		if runID != r.ID {
-			var err error
-			source, err = Load(runID)
-			if err != nil {
-				return "", err
-			}
-		}
-		objective = source.Tasks[taskID].Objective
+func (r *Run) taskObjective(id, reviews, replaces, objective string) (string, error) {
+	if replaces == "" {
+		objective = r.ID + "/" + id
 	}
 	if reviews == "" {
 		return objective, nil
