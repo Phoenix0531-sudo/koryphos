@@ -31,7 +31,7 @@ koryphos worker result RUN TASK [-attempt N]
 koryphos worker report RUN TASK [-file FILE] [-confirm-stopped]
 koryphos worker review RUN TASK -revision SHA
 koryphos worker retire RUN TASK -reason TEXT [-confirm-stopped]
-koryphos turn RUN TASK (internal)
+koryphos turn STATE_HOME RUN TASK (internal)
 
 Worker start accepts invocation settings -harness, -model, -effort, -speed,
 -account, -sandbox, -skill, -workflow, -mode, -placement, -native-profile

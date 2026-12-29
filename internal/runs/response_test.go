@@ -29,7 +29,7 @@ func TestKilledResponseWriterPreservesOldRecord(t *testing.T) {
 	repo := testRepo(t)
 	run := testRun(t, repo, 1)
 	reserveTask(t, run.ID, "task", repo)
-	if err := UpdateResponse(run.ID, func(run *Run) error {
+	if err := UpdateResponse(os.Getenv("XDG_STATE_HOME"), run.ID, func(run *Run) error {
 		return run.StoreResponse(run.Tasks["task"], Response{Attempt: 1, Turn: "old"}, "old response")
 	}); err != nil {
 		t.Fatal(err)

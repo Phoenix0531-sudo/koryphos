@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -378,15 +377,6 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 			profile.Settings
 			Inherited []string `json:"inherited"`
 		}{true, settings, settings.Inherited()}, nil
-	}
-	if len(receiver) > 0 {
-		dir, err := runs.Dir(runID)
-		if err != nil {
-			return nil, err
-		}
-		// The cmux server may launch workers with a different environment.
-		stateHome := filepath.Dir(filepath.Dir(dir))
-		argv = append([]string{"/usr/bin/env", "XDG_STATE_HOME=" + stateHome}, argv...)
 	}
 	targetPane, err := resolvePane(*pane)
 	if err != nil {

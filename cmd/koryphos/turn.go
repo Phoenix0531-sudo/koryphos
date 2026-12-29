@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -13,13 +14,13 @@ import (
 )
 
 func receiveTurn(args []string, stdin io.Reader) error {
-	if len(args) != 2 && len(args) != 3 {
-		return errors.New("expected turn RUN TASK with a completion payload")
+	if len(args) != 3 && len(args) != 4 {
+		return errors.New("expected turn STATE_HOME RUN TASK with a completion payload")
 	}
 	harness := "claude"
-	if len(args) == 3 {
+	if len(args) == 4 {
 		harness = "codex"
-		stdin = strings.NewReader(args[2])
+		stdin = strings.NewReader(args[3])
 	}
 	data, err := io.ReadAll(stdin)
 	if err != nil {
@@ -72,9 +73,9 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		return errors.New("completion payload is missing session, turn or message")
 	}
 
-	runID, taskID := args[0], args[1]
+	stateHome, runID, taskID := args[0], args[1], args[2]
 	ignored := errors.New("unmatched Codex session")
-	err = runs.UpdateResponse(runID, func(run *runs.Run) error {
+	err = runs.UpdateResponse(stateHome, runID, func(run *runs.Run) error {
 		task := run.Tasks[taskID]
 		if task == nil {
 			return fmt.Errorf("unknown task %q in run %q", taskID, runID)
@@ -189,5 +190,10 @@ func turnReceiver(runID, taskID string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []string{executable, "turn", runID, taskID}, nil
+	dir, err := runs.Dir(runID)
+	if err != nil {
+		return nil, err
+	}
+	stateHome := filepath.Dir(filepath.Dir(dir))
+	return []string{executable, "turn", stateHome, runID, taskID}, nil
 }

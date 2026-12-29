@@ -31,7 +31,7 @@ func codexPayload(t *testing.T, session, turn, text string, input ...string) str
 
 func deliverTurn(t *testing.T, payload string) {
 	t.Helper()
-	if code, out, err := invoke(terminalAPI{}, "turn", "run", "task", payload); code != 0 || out != "" || err != "" {
+	if code, out, err := invoke(terminalAPI{}, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task", payload); code != 0 || out != "" || err != "" {
 		t.Fatalf("receiver = (%d, %q, %q)", code, out, err)
 	}
 }
@@ -70,7 +70,7 @@ func turnProcess(t *testing.T, args ...string) *exec.Cmd {
 func TestTurnCodexCompleteResponse(t *testing.T) {
 	submittedFixture(t)
 	text := strings.Repeat("quotes \"' and \\ and فارسی 🙂\n", 5000)
-	cmd := turnProcess(t, "turn", "run", "task", codexPayload(t, "session", "one", text, "secret prompt", "private input"))
+	cmd := turnProcess(t, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task", codexPayload(t, "session", "one", text, "secret prompt", "private input"))
 	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
 		t.Fatalf("receiver = %q, %v", out, err)
 	}
@@ -97,7 +97,7 @@ func TestTurnCodexCompleteResponse(t *testing.T) {
 
 func TestTurnClaudeStop(t *testing.T) {
 	submittedFixture(t)
-	cmd := turnProcess(t, "turn", "run", "task")
+	cmd := turnProcess(t, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task")
 	cmd.Stdin = strings.NewReader(`{"hook_event_name":"Stop","session_id":"claude-session","cwd":"/fake","last_assistant_message":"hello\nworld","input-messages":42}`)
 	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
 		t.Fatalf("receiver = %q, %v", out, err)
@@ -105,7 +105,7 @@ func TestTurnClaudeStop(t *testing.T) {
 	if result := readResult(t); result.Session != "claude-session" || result.Turn != "" || result.Text != "hello\nworld" {
 		t.Fatalf("Claude result = %+v", result)
 	}
-	deliver := turnProcess(t, "turn", "run", "task")
+	deliver := turnProcess(t, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task")
 	deliver.Stdin = strings.NewReader(`{"hook_event_name":"Stop","session_id":"claude-session","prompt_id":"prompt","last_assistant_message":"next"}`)
 	if out, err := deliver.CombinedOutput(); err != nil || len(out) != 0 || readResult(t).Turn != "prompt" {
 		t.Fatalf("Claude prompt receiver = %q, %v", out, err)
@@ -168,7 +168,7 @@ func TestTurnRejectedPayloads(t *testing.T) {
 		{"other Codex event", "run", "task", `{"type":"other","input-messages":42}`, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			code, stdout, stderr := invoke(terminalAPI{}, "turn", test.run, test.task, test.input)
+			code, stdout, stderr := invoke(terminalAPI{}, "turn", os.Getenv("XDG_STATE_HOME"), test.run, test.task, test.input)
 			if code != 0 || stdout != "" || (test.diagnostic == "" && stderr != "") ||
 				(test.diagnostic != "" && (!strings.Contains(stderr, test.diagnostic) || strings.Count(stderr, "\n") != 1)) {
 				t.Fatalf("receiver = (%d, %q, %q)", code, stdout, stderr)
@@ -180,7 +180,7 @@ func TestTurnRejectedPayloads(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	input := strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":1}`)
-	if code := executeWithInput([]string{"turn", "unknown", "task"}, input, &stdout, &stderr, terminalAPI{}); code != 0 ||
+	if code := executeWithInput([]string{"turn", os.Getenv("XDG_STATE_HOME"), "unknown", "task"}, input, &stdout, &stderr, terminalAPI{}); code != 0 ||
 		stdout.Len() != 0 || stderr.Len() != 0 {
 		t.Fatalf("other Claude event = (%d, %q, %q)", code, &stdout, &stderr)
 	}
@@ -197,7 +197,7 @@ func TestTurnParallelReceivers(t *testing.T) {
 	for i := range children {
 		child := &children[i]
 		n := strconv.Itoa(i)
-		child.cmd = turnProcess(t, "turn", "run", "task", codexPayload(t, "same-session", n, "response "+n, "secret prompt"))
+		child.cmd = turnProcess(t, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task", codexPayload(t, "same-session", n, "response "+n, "secret prompt"))
 		child.cmd.Stdout, child.cmd.Stderr = &child.out, &child.out
 		if err := child.cmd.Start(); err != nil {
 			t.Fatal(err)
@@ -295,21 +295,32 @@ func TestTurnLaunchStateHome(t *testing.T) {
 	for _, harness := range []string{"codex", "claude", "opencode"} {
 		t.Run(harness, func(t *testing.T) {
 			f := fixture(t, 1)
-			bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
-			if err := os.WriteFile(filepath.Join(bin, harness), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+			bin := filepath.Join(t.TempDir(), "bin=v2")
+			if err := os.Mkdir(bin, 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			script := "#!/bin/sh\nprintf '%s\\n' \"$XDG_STATE_HOME\"\n"
+			if err := os.WriteFile(filepath.Join(bin, harness), []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
 			runID := "run-" + harness
 			mustInvoke(t, f.terminal, "run", "create", runID)
 			f.terminal.start = func(_, _, _, _, _ string, argv []string) (transport.Terminal, error) {
-				want := "XDG_STATE_HOME=" + os.Getenv("XDG_STATE_HOME")
+				if argv[0] != filepath.Join(bin, harness) {
+					t.Fatalf("%s argv = %q", harness, argv)
+				}
 				if harness == "opencode" {
-					if len(argv) != 2 || argv[0] != filepath.Join(bin, harness) {
+					if len(argv) != 2 {
 						t.Fatalf("OpenCode argv = %q", argv)
 					}
-				} else if argv[0] != "/usr/bin/env" || argv[1] != want ||
-					!strings.Contains(strings.Join(argv[2:], " "), fmt.Sprintf("run-%s", harness)) {
-					t.Fatalf("%s argv = %q", harness, argv)
+				} else if !strings.Contains(strings.Join(argv[1:], " "), os.Getenv("XDG_STATE_HOME")) {
+					t.Fatalf("%s receiver argv = %q", harness, argv)
+				}
+				cmd := exec.Command(argv[0], argv[1:]...)
+				cmd.Env = append(os.Environ(), "XDG_STATE_HOME=/fake/cmux-state")
+				if out, err := cmd.CombinedOutput(); err != nil || string(out) != "/fake/cmux-state\n" {
+					t.Fatalf("%s launch = %q, %v", harness, out, err)
 				}
 				return transport.Terminal{ID: "terminal", Status: "blocked"}, nil
 			}
@@ -509,7 +520,7 @@ func TestWaitForStoredResponse(t *testing.T) {
 				}
 				var stdout, stderr bytes.Buffer
 				input := strings.NewReader(`{"hook_event_name":"Stop","session_id":"session","last_assistant_message":"late response"}`)
-				if code := executeWithInput([]string{"turn", "run", "task"}, input, &stdout, &stderr, f.terminal); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
+				if code := executeWithInput([]string{"turn", os.Getenv("XDG_STATE_HOME"), "run", "task"}, input, &stdout, &stderr, f.terminal); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
 					t.Fatalf("Claude receiver = (%d, %q, %q)", code, &stdout, &stderr)
 				}
 			}
@@ -552,5 +563,18 @@ func TestReportRejectsExplicitEmptyFile(t *testing.T) {
 	}
 	if task := mustTask(t, "task"); task.State == "reported" || task.Report != "" {
 		t.Fatalf("invalid filename recorded a report: %+v", task)
+	}
+}
+
+func TestTurnReceiverUsesExplicitStateHome(t *testing.T) {
+	submittedFixture(t)
+	cmd := turnProcess(t, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task",
+		codexPayload(t, "session", "one", "response", "secret prompt"))
+	cmd.Env = append(cmd.Env, "XDG_STATE_HOME="+t.TempDir())
+	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
+		t.Fatalf("receiver = %q, %v", out, err)
+	}
+	if got := readResult(t); got.Text != "response" {
+		t.Fatalf("result = %+v", got)
 	}
 }

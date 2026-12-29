@@ -23,7 +23,8 @@ func TestCompletionReceiverArguments(t *testing.T) {
 	if err := os.WriteFile(executable, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	receiver := []string{executable, "turn", "run", "task"}
+	stateHome := filepath.Join(dir, "state home='")
+	receiver := []string{executable, "turn", stateHome, "run", "task"}
 	argv, err := Command(Settings{Harness: "codex"}, dir, "", receiver...)
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +57,7 @@ func TestCompletionReceiverArguments(t *testing.T) {
 	}
 	hook := settings.Hooks.Stop[0].Hooks[0]
 	out, err := exec.Command("/bin/sh", "-c", hook.Command).CombinedOutput()
-	if hook.Type != "command" || err != nil || string(out) != "turn\nrun\ntask\n" {
+	if hook.Type != "command" || err != nil || string(out) != strings.Join(receiver[1:], "\n")+"\n" {
 		t.Fatalf("Claude hook = %q, %v", out, err)
 	}
 

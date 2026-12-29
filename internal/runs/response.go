@@ -26,8 +26,12 @@ type Response struct {
 }
 
 // UpdateResponse bounds lock contention so the receiver can return to the harness.
-func UpdateResponse(id string, change func(*Run) error) error {
-	_, err := updateWithLock(id, change, os.Rename, func(dir string) (*os.File, error) {
+func UpdateResponse(stateHome, id string, change func(*Run) error) error {
+	dir, err := runDir(stateHome, id)
+	if err != nil {
+		return err
+	}
+	_, err = updateWithLock(id, dir, change, os.Rename, func(dir string) (*os.File, error) {
 		return lockRunFor(dir, 5*time.Second)
 	})
 	return err
