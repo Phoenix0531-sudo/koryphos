@@ -332,3 +332,24 @@ func TestObjectiveStatusAfterBranchSwitch(t *testing.T) {
 		}
 	}
 }
+
+func TestObjectiveStatusAfterInheritedBranchSwitch(t *testing.T) {
+	repo := testRepo(t)
+	first := testRun(t, repo, 2)
+	original := reserveTask(t, first.ID, "implementation", repo)
+	reviewTask(t, first.ID, original.ID, original.Start)
+	testGit(t, repo, "checkout", "-b", "other")
+	second := anotherRun(t, "second", repo, 2)
+	mustReserve(t, second.ID, Reservation{ID: "replacement", Tree: repo, Replaces: first.ID + "/" + original.ID})
+	second, err := Load(second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objectives, err := second.Objectives()
+	if err != nil || len(objectives) != 1 {
+		t.Fatalf("status = %+v, %v", objectives, err)
+	}
+	if status := objectives[0]; status.CurrentTask != "second/replacement" || status.Current == nil || *status.Current {
+		t.Fatalf("acceptance from another branch is current: %+v", status)
+	}
+}
