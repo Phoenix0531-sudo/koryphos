@@ -520,6 +520,8 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 				reason = "brief is pending after the readiness deadline. Run worker send to try again"
 			case record.Dispatch == pending:
 				reason = "wait deadline passed with the brief pending. Run worker send when ready"
+			case withObservation(record, latest, nil).Turn == notStarted:
+				reason = "wait deadline passed with turn not_started. The brief may be in the input box. Run worker inspect and do not send it again"
 			}
 			saved, err := recordObservation(runID, task, record, latest, nil, reason)
 			if errors.Is(err, errObservationConflict) {

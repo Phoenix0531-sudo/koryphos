@@ -23,7 +23,7 @@ Each run lives in `$XDG_STATE_HOME/koryphos/ID` or `~/.local/state/koryphos/ID`.
 | 0 | Command completed. For `wait`, the turn is `finished`. | Inspect or verify the result before reporting. |
 | 1 | Command error. | Check the diagnostic and correct the error. |
 | 3 | Worker is `blocked`, `failed` or `uncertain`, or the turn is `error` or `ended`. | Resolve a named dialog manually. Otherwise inspect the worker and verify its work. |
-| 124 | Deadline passed with a pending brief or a turn still in progress. | Run `worker send` for a pending brief or `worker wait` to keep checking a submitted turn. |
+| 124 | Deadline passed with a pending brief or a submitted turn still `not_started` or `running`. | Run `worker send` for a pending brief. If a submitted turn is `not_started`, check the input box with `worker inspect` and do not resend. Run `worker wait` to keep checking a running turn. |
 
 Exit codes 3 and 124 print the task as JSON. The stderr diagnostic and the ledger blocker give the same reason and next action. Start and send check readiness for up to 60 seconds and return after delivery. Only the pre-typing refusal `agent.waiting_for_input` permits a retry. If cmux reports `send.not_submitted`, the brief may still be in the input box. Inspect the terminal and do not send the brief again. A live harness without a root record or dialog is `starting`. It is `idle` when its prompt accepts input, `working` while it processes, `blocked` at a dialog, and `exited` when its process has ended. `unknown` means the state could not be verified.
 

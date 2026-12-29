@@ -110,7 +110,7 @@ func TestWaitPolling(t *testing.T) {
 		code                        int
 	}{
 		{"early transport answer", "10m", "", "finished", []sample{working, working, done}, []time.Duration{0, time.Second, 2 * time.Second}, 0},
-		{"real expiry", "1500ms", "wait deadline", "running", []sample{working, working, working}, []time.Duration{0, time.Second, 1500 * time.Millisecond}, 124},
+		{"real expiry", "1500ms", "Run worker wait to keep checking the turn", "running", []sample{working, working, working}, []time.Duration{0, time.Second, 1500 * time.Millisecond}, 124},
 		{"completion at deadline", "1500ms", "", "finished", []sample{working, working, done}, []time.Duration{0, time.Second, 1500 * time.Millisecond}, 0},
 		{"one lost query", "10m", "", "finished", []sample{lostQuery, working, done}, []time.Duration{0, time.Second, 2 * time.Second}, 0},
 		{"two lost queries", "10m", "", "finished", []sample{lostQuery, lostQuery, done}, []time.Duration{0, time.Second, 2 * time.Second}, 0},
@@ -176,13 +176,14 @@ func submittedFixture(t *testing.T) testFixture {
 }
 
 func TestTurnCompletionAndFollowUp(t *testing.T) {
+	const notStartedReason = "not_started. The brief may be in the input box. Run worker inspect and do not send it again"
 	for _, tc := range []struct {
 		name, state, sequence, turn, reason string
 		code                                int
 		followUp                            bool
 	}{
-		{"unchanged baseline", "done", "10", "not_started", "deadline", 124, false},
-		{"acknowledgement", "idle", "11", "not_started", "deadline", 124, false},
+		{"unchanged baseline", "done", "10", "not_started", notStartedReason, 124, false},
+		{"acknowledgement", "idle", "11", "not_started", notStartedReason, 124, false},
 		{"sequence regression", "done", "9", "", "sequence", 3, false},
 		{"immediate done", "done", "11", "finished", "", 0, true},
 		{"interrupt", "idle", "12", "ended", "without completion", 3, true},
