@@ -336,10 +336,14 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	if err := c.readJSON(&records, "terminal", t.ID, "status"); err != nil {
 		return t, err
 	}
+	app := harness
+	if harness == "claude" {
+		app = "claude-code"
+	}
 	t.Status = "starting"
 	var blocked, question string
 	for _, record := range records {
-		if record.App != harness {
+		if record.App != app {
 			continue
 		}
 		if record.State == "blocked" && blocked == "" {

@@ -277,8 +277,8 @@ func TestInspectHarnessState(t *testing.T) {
 	for _, tc := range []struct {
 		name, row, records, state, sequence, status, kind string
 	}{
-		{"no root", "idle", `[{"app":"claude","state":"idle","updated_seq":"1"}]`, "", "", "starting", ""},
-		{"delayed root", "working", `[{"app":"codex","state":"idle","status":"done","updated_seq":"6"},{"app":"claude","state":"blocked"}]`, "idle", "6", "idle", ""},
+		{"no root", "idle", `[{"app":"claude-code","state":"idle","updated_seq":"1"}]`, "", "", "starting", ""},
+		{"delayed root", "working", `[{"app":"codex","state":"idle","status":"done","updated_seq":"6"},{"app":"claude-code","state":"blocked"}]`, "idle", "6", "idle", ""},
 		{"trust", "idle", `[{"app":"codex","id":"startup/trust","kind":"permission","state":"blocked","updated_seq":"1"}]`, "", "", "blocked", "startup/trust"},
 		{"hooks", "working", `[{"app":"codex","state":"idle","updated_seq":"5"},{"app":"codex","id":"startup/hooks","state":"blocked","updated_seq":"6"}]`, "idle", "5", "blocked", "startup/hooks"},
 		{"permission", "done", `[{"app":"codex","state":"blocked","kind":"permission","updated_seq":"6"}]`, "blocked", "6", "blocked", "permission"},
@@ -394,26 +394,35 @@ func TestReadRejectsMissingText(t *testing.T) {
 	}
 }
 
-func TestSecondaryHarnessIdentity(t *testing.T) {
-	for _, h := range []string{"claude", "opencode"} {
-		dir := t.TempDir()
-		argv := []string{"/bin/" + h}
-		start := startStep(dir, "tab", "ready", 0, argv)
-		for i, arg := range start.Args {
-			if arg == "codex" {
-				start.Args[i] = h
+func TestHarnessIdentityAndStatusApp(t *testing.T) {
+	for _, tc := range []struct {
+		name, harness, app, wantStatus, wantState, wantSeq string
+	}{
+		{"Claude Code", "claude", "claude-code", "idle", "idle", "1"},
+		{"OpenCode", "opencode", "opencode", "idle", "idle", "1"},
+		{"Codex", "codex", "codex", "idle", "idle", "1"},
+		{"Codex inside Claude", "claude", "codex", "starting", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			argv := []string{"/bin/" + tc.harness}
+			start := startStep(dir, "tab", "ready", 0, argv)
+			for i, arg := range start.Args {
+				if arg == "codex" {
+					start.Args[i] = tc.harness
+				}
 			}
-		}
-		useFake(t, start, show(true, "running", ""), list(strings.Replace(listRow("working"), "codex", h, 1)),
-			status(fmt.Sprintf(`[{"app":%q,"state":"idle","updated_seq":"1"}]`, h)))
-		got, err := Start(name, pane, "tab", dir, h, argv)
-		if err != nil || got.Status != "starting" {
-			t.Fatalf("%s launch: %+v %v", h, got, err)
-		}
-		got, err = Inspect(got, true)
-		if err != nil || got.Status != "idle" {
-			t.Fatalf("%s inspect: %+v %v", h, got, err)
-		}
+			useFake(t, start, show(true, "running", ""), list(strings.Replace(listRow("working"), "codex", tc.harness, 1)),
+				status(fmt.Sprintf(`[{"app":%q,"id":"","kind":null,"state":"idle","status":"idle","updated_seq":"1"}]`, tc.app)))
+			got, err := Start(name, pane, "tab", dir, tc.harness, argv)
+			if err != nil || got.Status != "starting" {
+				t.Fatalf("Start = %+v, %v", got, err)
+			}
+			got, err = Inspect(got, true)
+			if err != nil || got.Status != tc.wantStatus || got.State != tc.wantState || got.Sequence != tc.wantSeq {
+				t.Fatalf("Inspect = %+v, %v", got, err)
+			}
+		})
 	}
 }
 
