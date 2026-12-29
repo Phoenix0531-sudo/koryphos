@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/curedbylethe/koryphos/internal/runs"
 	"github.com/curedbylethe/koryphos/internal/transport"
@@ -166,6 +167,35 @@ func TestWaitRejectsRetiredWorker(t *testing.T) {
 			if after := mustTask(t, "task"); !sameSnapshot(after, before) {
 				t.Fatalf("wait changed retired worker: %+v", after)
 			}
+		})
+	}
+}
+
+func TestWaitRejectsWorkerRetiredWhilePolling(t *testing.T) {
+	for _, during := range []string{"observation", "sleep"} {
+		t.Run(during, func(t *testing.T) {
+			f := submittedFixture(t)
+			clock := &fakeClock{}
+			clock.install(&f.terminal)
+			exited := f.terminal
+			exited.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+				terminal.Status = "exited"
+				return terminal, nil
+			}
+			retire := func() {
+				mustInvoke(t, exited, "worker", "retire", "run", "task", "-reason", "worker exited")
+			}
+			if during == "sleep" {
+				f.terminal.inspect = sample{state: "working", seq: "11"}.observe
+				sleep := f.terminal.sleep
+				f.terminal.sleep = func(d time.Duration) { sleep(d); retire() }
+			} else {
+				f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+					retire()
+					return exited.inspect(terminal, pending)
+				}
+			}
+			requireCLIError(t, f.terminal, `task "task" is retired`, "worker", "wait", "run", "task", "-timeout", "5s")
 		})
 	}
 }
