@@ -174,7 +174,7 @@ func validateRun(r *Run, id string) error {
 			return fmt.Errorf("invalid task entry %q", id)
 		}
 		switch task.State {
-		case "reserved", "active", "uncertain", "blocked", "failed", "reported", "reviewed", "stale":
+		case "reserved", "active", "uncertain", "blocked", "failed", "reported", "reviewed", "stale", "retired":
 		default:
 			return fmt.Errorf("invalid state %q for task %q", task.State, id)
 		}

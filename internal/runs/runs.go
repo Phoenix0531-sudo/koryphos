@@ -177,6 +177,28 @@ func writeBrief(dir, id, brief string) (string, error) {
 	return path, nil
 }
 
+// Retire releases a task's reservation after the caller verifies worker eligibility.
+func (r *Run) Retire(id, reason string) error {
+	if err := checkName(id); err != nil {
+		return err
+	}
+	task := r.Tasks[id]
+	if task == nil {
+		return fmt.Errorf("unknown task %q", id)
+	}
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("task %q needs a retirement reason", id)
+	}
+	switch task.State {
+	case "reserved", "active", "blocked", "uncertain", "failed", "stale":
+	default:
+		return fmt.Errorf("cannot retire task %q in state %s", id, task.State)
+	}
+	task.State, task.Blocker = "retired", reason
+	task.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
 // Review records the explicitly supplied full HEAD of a reported task.
 func (r *Run) Review(id, revision string) error {
 	if err := checkName(id); err != nil {
@@ -221,7 +243,7 @@ func (r *Run) Reconcile() error {
 	evidence := newEvidence(r)
 	stale := make(map[*Task]error)
 	for _, task := range r.Tasks {
-		if task.State == "stale" {
+		if task.State == "stale" || task.State == "retired" {
 			continue
 		}
 		var err error
