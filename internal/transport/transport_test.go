@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -24,7 +23,6 @@ const (
 )
 
 type fakeStep struct {
-	Hang   bool     `json:"hang,omitempty"`
 	Args   []string `json:"args"`
 	Stdin  string   `json:"stdin"`
 	Stdout string   `json:"stdout"`
@@ -82,9 +80,6 @@ func runFakeStep() (int, error) {
 	}
 	fmt.Fprint(os.Stdout, step.Stdout)
 	fmt.Fprint(os.Stderr, step.Stderr)
-	if step.Hang {
-		time.Sleep(10 * time.Second)
-	}
 	return step.Exit, nil
 }
 
@@ -113,6 +108,8 @@ func useFake(t *testing.T, steps ...fakeStep) string {
 		t.Fatal(err)
 	}
 	t.Setenv("CMUX_TUI_CLI", path)
+	// The fake is itself a race-instrumented subprocess.
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
 	t.Setenv("KORYPHOS_TEST_TRANSPORT", dir)
 	t.Cleanup(func() {
 		got, err := os.ReadFile(position)
@@ -124,7 +121,7 @@ func useFake(t *testing.T, steps ...fakeStep) string {
 }
 
 func worker() Terminal {
-	return Terminal{ID: id, Tab: tab, Pane: pane, Workspace: workspace, Name: name, Status: "idle"}
+	return Terminal{ID: id, Tab: tab, Pane: pane, Workspace: workspace, Name: name, Status: "idle", State: "idle", Sequence: "1"}
 }
 
 func listRow(status string) string {
@@ -148,7 +145,7 @@ func startStep(dir, placement, state string, exit int, argv []string) fakeStep {
 	if placement != "tab" {
 		args = append(args, "--split", placement)
 	}
-	args = append(args, "--cwd", dir, "--no-focus", "--cmd", argv[0], "--harness", "codex", "--timeout", "20s", "--")
+	args = append(args, "--cwd", dir, "--no-focus", "--cmd", argv[0], "--harness", "codex", "--no-wait", "--")
 	args = append(args, argv[1:]...)
 	return fakeStep{Args: args, Exit: exit,
 		Stdout: fmt.Sprintf(`{"terminal":%q,"tab_id":%q,"pane_id":%q,"workspace_id":%q,"state":%q}`, id, tab, pane, workspace, state)}
@@ -162,25 +159,13 @@ func TestDoctorUsesNightlyOverride(t *testing.T) {
 	}
 }
 
-func TestStartReadyThenDelayedDialog(t *testing.T) {
+func TestStartReturnsIdentityWithoutWaiting(t *testing.T) {
 	dir := t.TempDir()
 	argv := []string{"/usr/bin/env", "CODEX_HOME=/tmp/a b", "/Applications/Codex Binary", "--literal", "$(do nothing)"}
-	useFake(t, startStep(dir, "right", "ready", 0, argv),
-		list(listRow("idle")), show(true, "running", ""),
-		list(listRow("blocked")), show(true, "running", ""),
-		fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: `{"text":"Trust this folder?\n"}`},
-		list(listRow("blocked")), show(true, "running", ""))
+	useFake(t, startStep(dir, "right", "started", 0, argv))
 	got, err := Start(name, pane, "right", dir, "codex", argv)
-	if err != nil || got.ID != id || got.Status != "idle" {
+	if err != nil || got.ID != id || got.Status != "starting" {
 		t.Fatalf("Start = %+v, %v", got, err)
-	}
-	screen, err := Read(got)
-	if err != nil || screen != "Trust this folder?\n" {
-		t.Fatalf("Read = %q, %v", screen, err)
-	}
-	got, err = Send(got, "first message", 0)
-	if err == nil || got.Status != "blocked" {
-		t.Fatalf("Send = %+v, %v; want a blocked refusal", got, err)
 	}
 }
 
@@ -189,17 +174,22 @@ func TestStartProvisionalOutcomes(t *testing.T) {
 		state  string
 		exit   int
 		status string
+		kind   string
 	}{
-		{"timeout", 124, "starting"},
-		{"blocked", 4, "blocked"},
-		{"exited", 1, "exited"},
+		{"ready", 0, "starting", ""},
+		{"blocked", 4, "blocked", "startup/trust"},
+		{"exited", 1, "exited", ""},
 	} {
 		t.Run(tc.state, func(t *testing.T) {
 			dir := t.TempDir()
 			argv := []string{"/usr/bin/env"}
-			useFake(t, startStep(dir, "tab", tc.state, tc.exit, argv))
+			step := startStep(dir, "tab", tc.state, tc.exit, argv)
+			if tc.kind != "" {
+				step.Stdout = strings.TrimSuffix(step.Stdout, "}") + `,"dialog":{"id":"startup/trust","kind":"permission"}}`
+			}
+			useFake(t, step)
 			got, err := Start(name, pane, "tab", dir, "codex", argv)
-			if err != nil || got.ID != id || got.Status != tc.status {
+			if err != nil || got.ID != id || got.Status != tc.status || got.Kind != tc.kind {
 				t.Fatalf("Start = %+v, %v; want %s and an identity", got, err, tc.status)
 			}
 		})
@@ -269,119 +259,91 @@ func TestInspectRejectsIdentityDisagreement(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useFake(t, tc.steps...)
-			got, err := Send(worker(), "must not send", 0)
-			if err == nil || got.Status != "unknown" {
-				t.Fatalf("Send = %+v, %v; want unknown and an error", got, err)
+			got, err := Inspect(worker(), false)
+			if !errors.Is(err, ErrIdentity) || got.Status != "unknown" {
+				t.Fatalf("Inspect = %+v, %v; want unknown and an error", got, err)
 			}
 		})
 	}
 }
 
-func TestSendRefusesNonIdle(t *testing.T) {
+func status(body string) fakeStep {
+	return fakeStep{Args: []string{"--json", "terminal", id, "status"}, Stdout: body}
+}
+
+func TestInspectHarnessState(t *testing.T) {
 	for _, tc := range []struct {
-		status  string
-		running bool
-		want    string
+		name, row, records, state, sequence, status, kind string
 	}{
-		{"working", true, "working"},
-		{"blocked", true, "blocked"},
-		{"unknown", true, "unknown"},
-		{"ended", true, "exited"},
-		{"idle", false, "exited"},
+		{"no root", "idle", `[{"app":"claude","state":"idle","updated_seq":"1"}]`, "", "", "starting", ""},
+		{"delayed root", "working", `[{"app":"codex","state":"idle","status":"done","updated_seq":"6"},{"app":"claude","state":"blocked"}]`, "idle", "6", "idle", ""},
+		{"trust", "idle", `[{"app":"codex","id":"startup/trust","kind":"permission","state":"blocked","updated_seq":"1"}]`, "", "", "blocked", "startup/trust"},
+		{"hooks", "working", `[{"app":"codex","state":"idle","updated_seq":"5"},{"app":"codex","id":"startup/hooks","state":"blocked","updated_seq":"6"}]`, "idle", "5", "blocked", "startup/hooks"},
+		{"permission", "done", `[{"app":"codex","state":"blocked","kind":"permission","updated_seq":"6"}]`, "blocked", "6", "blocked", "permission"},
+		{"question", "working", `[{"app":"codex","state":"working","status":"blocked","updated_seq":"8"}]`, "working", "8", "blocked", "question"},
+		{"failed turn", "working", `[{"app":"codex","state":"error","status":"working","updated_seq":"8"}]`, "error", "8", "idle", ""},
+		{"interrupted", "done", `[{"app":"codex","state":"idle","status":"done","updated_seq":"8"}]`, "idle", "8", "idle", ""},
 	} {
-		t.Run(tc.status, func(t *testing.T) {
-			useFake(t, list(listRow(tc.status)), show(tc.running, "running", ""))
-			got, err := Send(worker(), "must not send", 0)
-			if err == nil || got.Status != tc.want {
-				t.Fatalf("Send = %+v, %v; want %s and an error", got, err, tc.want)
+		t.Run(tc.name, func(t *testing.T) {
+			useFake(t, list(listRow(tc.row)), show(true, "running", ""), status(tc.records))
+			got, err := Inspect(worker(), false)
+			if err != nil || got.Status != tc.status || got.Kind != tc.kind || got.State != tc.state || got.Sequence != tc.sequence {
+				t.Fatalf("Inspect = %+v, %v", got, err)
 			}
 		})
 	}
 }
 
-func TestSendAndWaitWithPendingTimeout(t *testing.T) {
-	const prompt = "first line\nsecond line: $HOME and \"quotes\"\n"
-	useFake(t,
-		list(listRow("done")), show(true, "running", ""),
-		fakeStep{
-			Args:  []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "30000ms"},
-			Stdin: prompt, Exit: 124, Stdout: `{"timed_out":true}`,
-		},
-		list(listRow("working")), show(true, "running", ""),
-		fakeStep{
-			Args: []string{"--json", "terminal", id, "wait", "--until", "idle", "--timeout", "3000ms"},
-			Exit: 124,
-		},
-		list(listRow("working")), show(true, "running", ""),
-		fakeStep{Args: []string{"--json", "terminal", id, "wait", "--until", "idle", "--timeout", "3000ms"}},
-		list(listRow("done")), show(true, "running", ""),
-	)
-	got, err := Send(worker(), prompt, 0)
-	var exit *exec.ExitError
-	want := worker()
-	want.Status = "unknown"
-	want.Reply = "latest"
-	if !errors.As(err, &exit) || exit.ExitCode() != 124 || got != want {
-		t.Errorf("Send = %+v, %v; want %+v and exit 124", got, err, want)
-	}
-	got, err = Wait(got, 3*time.Second)
-	if err != nil || got.Status != "working" {
-		t.Fatalf("Wait = %+v, %v; want working", got, err)
-	}
-	got, err = Wait(got, 3*time.Second)
-	if err != nil || got.Status != "idle" || got.Reply != "latest" {
-		t.Fatalf("Wait = %+v, %v; want idle with a reply", got, err)
-	}
-}
-
-func TestSendRefreshesReply(t *testing.T) {
-	useFake(t, list(strings.Replace(listRow("idle"), "latest", "older", 1)), show(true, "running", ""),
-		fakeStep{Args: []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "2000ms"}, Stdin: "prompt", Stdout: fmt.Sprintf(`{"sent":true,"terminal":%q}`, id)},
-		list(listRow("done")), show(true, "running", ""))
-	got, err := Send(worker(), "prompt", 2*time.Second)
-	if err != nil || got.Status != "idle" || got.Reply != "latest" {
-		t.Fatalf("Send = %+v, %v; want idle with a fresh reply", got, err)
-	}
-}
-
-func TestSendReportsDialogRaisedAfterPreflight(t *testing.T) {
-	useFake(t, list(listRow("idle")), show(true, "running", ""),
-		fakeStep{
-			Args:   []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "30000ms"},
-			Stdin:  "first message",
-			Exit:   1,
-			Stderr: `{"code":"agent.waiting_for_input"}`,
+func TestInspectPendingAgentRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		row  string
+	}{
+		{"missing", ""},
+		{"unnamed", strings.Replace(listRow("idle"), `"name":"test-worker"`, `"name":null`, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useFake(t, list(tc.row), show(true, "running", ""), list(tc.row))
+			got, err := Inspect(worker(), true)
+			if err != nil || got.Status != "starting" {
+				t.Fatalf("Inspect pending = %+v, %v", got, err)
+			}
+			if got, err := Inspect(worker(), false); !errors.Is(err, ErrIdentity) {
+				t.Fatalf("Inspect submitted = %+v, %v", got, err)
+			}
 		})
-	got, err := Send(worker(), "first message", 0)
-	if err == nil || got.Status != "blocked" {
-		t.Fatalf("Send = %+v, %v; want a blocked refusal", got, err)
+	}
+}
+
+func TestInspectMissingSelector(t *testing.T) {
+	fault := fakeStep{Exit: 1, Stderr: `{"code":"selector.not_found"}`, Args: []string{"--json", "terminal", id, "show"}}
+	useFake(t, list(""), fault, list(listRow("idle")), show(true, "running", ""),
+		fakeStep{Exit: 1, Stdout: `{"code":"resource.not_found"}`, Args: []string{"--json", "terminal", id, "status"}})
+	for _, pending := range []bool{true, false} {
+		if got, err := Inspect(worker(), pending); !errors.Is(err, ErrIdentity) || got.Status != "unknown" {
+			t.Fatalf("Inspect = %+v, %v", got, err)
+		}
 	}
 }
 
 func TestInspectRetainsExitZero(t *testing.T) {
 	useFake(t, list(listRow("ended")), show(false, "exited", `,"exit_status":0`),
 		list(listRow("ended")), show(false, "exited", ""))
-	got, err := Inspect(worker())
+	got, err := Inspect(worker(), false)
 	if err != nil || got.Status != "exited" || got.Exit == nil || *got.Exit != 0 {
 		t.Fatalf("Inspect = %+v, %v; want exited with exit 0", got, err)
 	}
-	got, err = Inspect(got)
+	got, err = Inspect(got, false)
 	if err != nil || got.Status != "exited" || got.Exit == nil || *got.Exit != 0 {
 		t.Fatalf("Inspect without exit_status = %+v, %v; want exited with retained exit 0", got, err)
 	}
 }
 
 func TestReadRejectsMissingText(t *testing.T) {
-	useFake(t, list(listRow("idle")), show(true, "running", ""),
+	useFake(t, list(listRow("idle")), show(true, "running", ""), status("[]"),
 		fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: "{}"})
 	if _, err := Read(worker()); err == nil {
 		t.Fatal("Read accepted a response without screen text")
-	}
-}
-
-func TestDialogRequiresStructuredEvidence(t *testing.T) {
-	if hasErrorCode([]byte(`{"message":"agent.waiting_for_input"}`), fmt.Errorf("unknown"), "agent.waiting_for_input") {
-		t.Fatal("diagnostic text authorized a retry")
 	}
 }
 
@@ -395,63 +357,46 @@ func TestSecondaryHarnessIdentity(t *testing.T) {
 				start.Args[i] = h
 			}
 		}
-		useFake(t, start, list(strings.Replace(listRow("idle"), "codex", h, 1)), show(true, "running", ""))
+		useFake(t, start, list(strings.Replace(listRow("working"), "codex", h, 1)), show(true, "running", ""),
+			status(fmt.Sprintf(`[{"app":%q,"state":"idle","updated_seq":"1"}]`, h)))
 		got, err := Start(name, pane, "tab", dir, h, argv)
+		if err != nil || got.Status != "starting" {
+			t.Fatalf("%s launch: %+v %v", h, got, err)
+		}
+		got, err = Inspect(got, true)
 		if err != nil || got.Status != "idle" {
-			t.Fatalf("%s: %+v %v", h, got, err)
+			t.Fatalf("%s inspect: %+v %v", h, got, err)
 		}
 	}
 }
 
-func TestSendReceipt(t *testing.T) {
+func TestSendReceiptAndRefusals(t *testing.T) {
+	const prompt = "first line\n$HOME, \"quotes\" and متن فارسی\n"
 	for _, tc := range []struct {
-		terminal string
-		exit     int
-		ok       bool
-	}{{id, 124, true}, {"term_wrong", 0, false}, {"term_wrong", 124, false}} {
-		useFake(t, list(listRow("idle")), show(true, "running", ""), fakeStep{
-			Args: []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "1000ms"}, Stdin: "prompt", Exit: tc.exit,
-			Stdout: fmt.Sprintf(`{"sent":true,"timed_out":true,"terminal":%q,"status":"working"}`, tc.terminal)})
-		got, err := Send(worker(), "prompt", time.Second)
-		if (err == nil) != tc.ok || tc.ok && got.Status != "working" {
-			t.Fatalf("receipt %+v returned %+v %v", tc, got, err)
-		}
-	}
-}
-
-func TestMinuteWait(t *testing.T) {
-	useFake(t, list(listRow("working")), show(true, "running", ""),
-		fakeStep{Args: []string{"--json", "terminal", id, "wait", "--until", "idle", "--timeout", "60000ms"}},
-		list(listRow("idle")), show(true, "running", ""))
-	if _, err := Wait(worker(), time.Minute); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestReceiptBeforeProcessDeadline(t *testing.T) {
-	useFake(t, list(listRow("idle")), show(true, "running", ""), fakeStep{
-		Args: []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "1ms"}, Stdin: "prompt", Hang: true,
-		Stdout: fmt.Sprintf(`{"sent":true,"timed_out":true,"terminal":%q,"status":"working"}`, id)})
-	got, err := Send(worker(), "prompt", time.Millisecond)
-	if !errors.Is(err, ErrSubmitted) || got.ID != id || got.Status != "unknown" {
-		t.Fatalf("receipt lost: %+v %v", got, err)
-	}
-}
-
-func TestConflictingTimeout(t *testing.T) {
-	for _, tc := range []struct {
-		out, diagnostic string
-		hang            bool
+		name, out, stderr string
+		exit              int
+		ok, retry         bool
 	}{
-		{`{"sent":true,"timed_out":true,"terminal":"term_wrong","status":"working","code":"agent.waiting_for_input"}`, "", false},
-		{"", `{"code":"agent.waiting_for_input"}`, true},
+		{"receipt", fmt.Sprintf(`{"sent":true,"terminal":%q,"wait":"none"}`, id), "", 0, true, false},
+		{"wrong terminal", `{"sent":true,"terminal":"term_other","wait":"none"}`, "", 0, false, false},
+		{"wrong wait", fmt.Sprintf(`{"sent":true,"terminal":%q,"wait":"idle"}`, id), "", 0, false, false},
+		{"receipt and process error", fmt.Sprintf(`{"sent":true,"terminal":%q,"wait":"none"}`, id), "", 1, false, false},
+		{"dialog", "", `{"code":"agent.waiting_for_input"}`, 1, false, true},
+		{"not submitted", `{"code":"send.not_submitted"}`, "", 1, false, true},
+		{"diagnostic only", `{"message":"agent.waiting_for_input"}`, "", 1, false, false},
+		{"timeout", `{"code":"send.not_submitted"}`, "", 124, false, false},
+		{"conflicting receipt", `{"sent":true,"terminal":"term_other","code":"send.not_submitted"}`, "", 1, false, false},
 	} {
-		useFake(t, list(listRow("idle")), show(true, "running", ""), fakeStep{
-			Args: []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "1ms"}, Stdin: "prompt", Exit: 124,
-			Stdout: tc.out, Stderr: tc.diagnostic, Hang: tc.hang})
-		got, err := Send(worker(), "prompt", time.Millisecond)
-		if err == nil || errors.Is(err, ErrNotSent) || errors.Is(err, ErrSubmitted) || got.Status != "unknown" {
-			t.Errorf("conflicting receipt: status %s, error %v", got.Status, err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			useFake(t, fakeStep{
+				Args: []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "none"}, Stdin: prompt,
+				Stdout: tc.out, Stderr: tc.stderr, Exit: tc.exit,
+			})
+			got, err := Send(worker(), prompt, time.Second)
+			if (err == nil) != tc.ok || errors.Is(err, ErrNotSent) != tc.retry ||
+				(tc.ok && got != worker()) {
+				t.Fatalf("Send = %+v, %v", got, err)
+			}
+		})
 	}
 }

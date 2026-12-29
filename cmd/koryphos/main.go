@@ -33,24 +33,40 @@ Worker start accepts invocation settings -harness, -model, -effort, -speed,
 and -concurrency. Prefix any of these with -worker- for a worker override.
 Use init to create .koryphos.toml. User profiles live in $XDG_CONFIG_HOME/koryphos/config.toml
 (default ~/.config/koryphos/config.toml). Use -dry-run to inspect launch settings.
-After an unconfirmed send, report -confirm-stopped requires a verified terminal exit.`
+After an unconfirmed send, report -confirm-stopped requires a verified terminal exit.
+Start and send check readiness for up to 60 seconds and return after delivery.
+
+Exit codes
+  0    Command completed. For wait, the turn finished.
+  1    Command error.
+  3    Worker needs attention (blocked, failed, uncertain, or turn error or ended).
+  124  Deadline passed with work still pending.
+Exit 3 or 124 includes the task on stdout and the reason and next step on stderr.`
 
 func main() {
 	os.Exit(execute(os.Args[1:], os.Stdout, os.Stderr, systemTerminal))
 }
 
+// resultError is a failure that still has a result for stdout.
+type resultError struct {
+	error
+	value any
+	code  int
+}
+
 func execute(args []string, stdout, stderr io.Writer, terminal terminalAPI) int {
 	value, err := (cli{terminal: terminal}).command(args)
-	if err == nil {
-		err = json.NewEncoder(stdout).Encode(value)
+	code := 1
+	var result resultError
+	if errors.As(err, &result) {
+		value, code = result.value, result.code
+	}
+	if err == nil || result.value != nil {
+		err = errors.Join(err, json.NewEncoder(stdout).Encode(value))
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		var timeout pendingTimeout
-		if errors.As(err, &timeout) {
-			return 124
-		}
-		return 1
+		return code
 	}
 	return 0
 }

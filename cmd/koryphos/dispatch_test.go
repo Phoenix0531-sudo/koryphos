@@ -1,0 +1,333 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/curedbylethe/koryphos/internal/runs"
+	"github.com/curedbylethe/koryphos/internal/transport"
+)
+
+func TestDispatchReadinessAndRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		refuse    bool
+		wantCode  int
+		wantSends int
+	}{
+		{"delayed readiness and retry", false, 0, 2},
+		{"refused until deadline", true, 124, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixture(t, 1)
+			begin := time.Unix(1, 0)
+			clock := &fakeClock{time: begin}
+			clock.install(&f.terminal)
+			f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
+				return transport.Terminal{ID: "terminal", Status: "idle"}, nil
+			}
+			var checks []time.Duration
+			f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+				checks = append(checks, clock.time.Sub(begin))
+				if !pending {
+					t.Fatal("dispatch polled a terminal without a pending brief")
+				}
+				record, err := recordedTerminal(mustTask(t, "task"))
+				if err != nil || record.Dispatch != "pending" || record.Turn != "not_started" ||
+					record.BaselineSequence != "" {
+					t.Fatalf("readiness check before durable pending state: %+v, %v", record, err)
+				}
+				switch len(checks) {
+				case 1:
+					terminal.Status, terminal.State, terminal.Sequence = "starting", "", ""
+				case 2:
+					terminal.Status, terminal.State, terminal.Sequence = "working", "working", "2"
+				default:
+					terminal.Status, terminal.State, terminal.Sequence = "idle", "done", "3"
+				}
+				return terminal, nil
+			}
+			sends := 0
+			f.terminal.send = func(terminal transport.Terminal, text string, remaining time.Duration) (transport.Terminal, error) {
+				sends++
+				record, err := recordedTerminal(mustTask(t, "task"))
+				if err != nil || record.Dispatch != "sending" || record.BaselineSequence != "3" ||
+					record.BaselineState != "done" || remaining != readinessTimeout-clock.time.Sub(begin) ||
+					text != "secret prompt\n" {
+					t.Fatalf("bad submission at %v: %+v, %v, %q, %v", clock.time, record, err, text, remaining)
+				}
+				if tc.refuse {
+					// Leave time for one more retry after the first refusal.
+					if sends == 1 {
+						clock.time = begin.Add(readinessTimeout - time.Second)
+					} else {
+						clock.time = begin.Add(readinessTimeout)
+					}
+					return terminal, transport.ErrNotSent
+				}
+				if sends == 1 {
+					return terminal, transport.ErrNotSent
+				}
+				return terminal, nil
+			}
+			args := []string{"worker", "start", "run", "task", "-brief", f.brief}
+			if tc.wantCode == 0 {
+				mustInvoke(t, f.terminal, args...)
+			} else {
+				checkWorkerResult(t, f.terminal, tc.wantCode, "task", "brief is pending", args...)
+			}
+			if sends != tc.wantSends || !slices.Equal(checks[:3], []time.Duration{0, 500 * time.Millisecond, time.Second}) {
+				t.Fatalf("observations at %v, sends %d", checks, sends)
+			}
+			record, err := recordedTerminal(mustTask(t, "task"))
+			if err != nil || record.Turn != "not_started" {
+				t.Fatalf("unexpected delivery result %+v, %v", record, err)
+			}
+			if tc.refuse {
+				if elapsed := clock.time.Sub(begin); elapsed != readinessTimeout || record.Dispatch != "pending" ||
+					record.BaselineSequence != "" {
+					t.Fatalf("deadline result at %v: %+v", elapsed, record)
+				}
+			} else if record.Dispatch != "submitted" || len(checks) != 4 {
+				t.Fatalf("successful dispatch observed the turn: %+v, checks at %v", record, checks)
+			}
+		})
+	}
+}
+
+func TestWaitPolling(t *testing.T) {
+	working := sample{state: "working", seq: "11"}
+	done := sample{state: "done", seq: "12"}
+	lostQuery := sample{err: errors.New("socket busy")}
+	for _, tc := range []struct {
+		name, timeout, reason, turn string
+		samples                     []sample
+		checks                      []time.Duration
+		code                        int
+	}{
+		{"early transport answer", "10m", "", "finished", []sample{working, working, done}, []time.Duration{0, time.Second, 2 * time.Second}, 0},
+		{"real expiry", "1500ms", "wait deadline", "running", []sample{working, working, working}, []time.Duration{0, time.Second, 1500 * time.Millisecond}, 124},
+		{"completion at deadline", "1500ms", "", "finished", []sample{working, working, done}, []time.Duration{0, time.Second, 1500 * time.Millisecond}, 0},
+		{"one lost query", "10m", "", "finished", []sample{lostQuery, working, done}, []time.Duration{0, time.Second, 2 * time.Second}, 0},
+		{"two lost queries", "10m", "", "finished", []sample{lostQuery, lostQuery, done}, []time.Duration{0, time.Second, 2 * time.Second}, 0},
+		{"repeated failures", "10m", "socket busy", "not_started", []sample{lostQuery, lostQuery, lostQuery}, []time.Duration{0, time.Second, 2 * time.Second}, 3},
+		{"terminal lost", "10m", "identity", "not_started", []sample{{err: transport.ErrIdentity}}, []time.Duration{0}, 3},
+		{"terminal exited", "10m", "terminal exited", "ended", []sample{{status: "exited"}}, []time.Duration{0}, 3},
+		{"question while working", "10m", "question", "running", []sample{{status: "blocked", state: "working", seq: "11", kind: "question"}}, []time.Duration{0}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := submittedFixture(t)
+			begin := time.Unix(1, 0)
+			clock := &fakeClock{time: begin}
+			clock.install(&f.terminal)
+			var checks []time.Duration
+			f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+				if pending || len(checks) >= len(tc.samples) {
+					t.Fatalf("unexpected query %d, pending %v", len(checks)+1, pending)
+				}
+				next := tc.samples[len(checks)]
+				checks = append(checks, clock.time.Sub(begin))
+				return next.observe(terminal, pending)
+			}
+			args := []string{"worker", "wait", "run", "task", "-timeout", tc.timeout}
+			if tc.code == 0 {
+				mustInvoke(t, f.terminal, args...)
+			} else {
+				checkWorkerResult(t, f.terminal, tc.code, "task", tc.reason, args...)
+			}
+			record, err := recordedTerminal(mustTask(t, "task"))
+			if err != nil || record.Turn != tc.turn || !slices.Equal(checks, tc.checks) {
+				t.Fatalf("wait result %+v (%v), observations at %v, want %s and %v", record, err, checks, tc.turn, tc.checks)
+			}
+		})
+	}
+}
+
+type sample struct {
+	status, state, seq, kind string
+	err                      error
+}
+
+func (s sample) observe(t transport.Terminal, _ bool) (transport.Terminal, error) {
+	t.Status, t.State, t.Sequence, t.Kind = s.status, s.state, s.seq, s.kind
+	if t.Status == "" {
+		t.Status = "idle"
+		if t.State == "working" {
+			t.Status = "working"
+		}
+	}
+	return t, s.err
+}
+
+func submittedFixture(t *testing.T) testFixture {
+	t.Helper()
+	f := fixture(t, 1)
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = sample{state: "done", seq: "10"}.observe
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
+	return f
+}
+
+func TestTurnCompletionAndFollowUp(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, sequence, turn, reason string
+		code                                int
+		followUp                            bool
+	}{
+		{"unchanged baseline", "done", "10", "not_started", "deadline", 124, false},
+		{"acknowledgement", "idle", "11", "not_started", "deadline", 124, false},
+		{"sequence regression", "done", "9", "", "sequence", 3, false},
+		{"immediate done", "done", "11", "finished", "", 0, true},
+		{"interrupt", "idle", "12", "ended", "without completion", 3, true},
+		{"failed turn", "error", "11", "error", "turn failed", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := submittedFixture(t)
+			f.terminal.inspect = sample{state: tc.state, seq: tc.sequence}.observe
+			args := []string{"worker", "wait", "run", "task", "-timeout", "500ms"}
+			if tc.code == 0 {
+				mustInvoke(t, f.terminal, args...)
+			} else {
+				checkWorkerResult(t, f.terminal, tc.code, "task", tc.reason, args...)
+			}
+			record, err := recordedTerminal(mustTask(t, "task"))
+			if err != nil || record.Turn != tc.turn {
+				t.Fatalf("turn = %+v, %v", record, err)
+			}
+			if !tc.followUp {
+				if code, _, _ := invoke(f.terminal, "worker", "report", "run", "task", "-file", f.brief); code == 0 {
+					t.Fatal("report accepted a turn without an end")
+				}
+			}
+			follow := []string{"worker", "send", "run", "task", "-brief", f.brief, "-next", "2"}
+			code, stdout, stderr := invoke(f.terminal, follow...)
+			if (code == 0) != tc.followUp {
+				t.Fatalf("follow-up = (%d, %q, %q)", code, stdout, stderr)
+			}
+			if tc.followUp {
+				task := mustTask(t, "task")
+				record, err := recordedTerminal(task)
+				if err != nil || task.Attempt != 2 || record.Turn != "not_started" || record.BaselineSequence != tc.sequence ||
+					record.BaselineState != tc.state {
+					t.Fatalf("follow-up did not reset the attempt: %+v, %+v, %v", task, record, err)
+				}
+			}
+		})
+	}
+}
+
+func TestWaitPreservesFinishedAfterViewing(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
+	mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+	f.terminal.inspect = sample{state: "idle", seq: "13"}.observe
+	mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+	mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief)
+	record, err := recordedTerminal(mustTask(t, "task"))
+	if err != nil || record.Turn != "finished" {
+		t.Fatalf("viewing discarded completion: %+v, %v", record, err)
+	}
+}
+
+func TestWaitOldLedger(t *testing.T) {
+	for _, state := range []string{"done", "idle"} {
+		t.Run(state, func(t *testing.T) {
+			f := submittedFixture(t)
+			if _, err := updateTask("run", "task", func(task *runs.Task) error {
+				task.Terminal = json.RawMessage(`{"id":"terminal","status":"idle","dispatch":"submitted"}`)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			f.terminal.inspect = sample{state: state, seq: "2"}.observe
+			args := []string{"worker", "wait", "run", "task"}
+			if state == "done" {
+				mustInvoke(t, f.terminal, args...)
+			} else {
+				checkWorkerResult(t, f.terminal, 3, "task", "without completion", args...)
+			}
+		})
+	}
+}
+
+func TestResumeInterruptedDispatch(t *testing.T) {
+	f := submittedFixture(t)
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		record, err := recordedTerminal(task)
+		if err != nil {
+			return err
+		}
+		record.Dispatch = sending
+		task.State = "uncertain"
+		return storeTerminal(task, record)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+	f.terminal.send = func(t transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		panic("interrupted dispatch attempted to send again")
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	checkWorkerResult(t, f.terminal, 3, "task", "submission is unconfirmed", "worker", "send", "run", "task", "-brief", f.brief)
+	record, err := recordedTerminal(mustTask(t, "task"))
+	if err != nil || record.Dispatch != "sending" || record.BaselineSequence != "10" {
+		t.Fatalf("resume discarded intent: %+v, %v", record, err)
+	}
+}
+
+func TestHelpDocumentsWorkerExitCodes(t *testing.T) {
+	code, stdout, stderr := invoke(terminalAPI{}, "help")
+	for _, text := range []string{"0    Command completed", "1    Command error", "3    Worker needs attention", "124  Deadline passed", "60 seconds"} {
+		if code != 0 || stderr != "" || !strings.Contains(stdout, text) {
+			t.Fatalf("help missing %q: (%d, %q, %q)", text, code, stdout, stderr)
+		}
+	}
+}
+
+func TestWaitPendingBrief(t *testing.T) {
+	f := fixture(t, 1)
+	f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
+		return transport.Terminal{ID: "terminal", Status: "blocked", Kind: "startup/hooks"}, nil
+	}
+	checkWorkerResult(t, f.terminal, 3, "task", "startup/hooks", "worker", "start", "run", "task", "-brief", f.brief)
+	observations := 0
+	f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+		if !pending {
+			t.Fatal("waiting changed pending delivery")
+		}
+		observations++
+		return sample{state: "idle", seq: "1"}.observe(terminal, pending)
+	}
+	checkWorkerResult(t, f.terminal, 124, "task", "brief pending", "worker", "wait", "run", "task", "-timeout", "500ms")
+	record, err := recordedTerminal(mustTask(t, "task"))
+	if err != nil || record.Dispatch != "pending" || record.Turn != "not_started" || observations != 2 {
+		t.Fatalf("wait touched the pending brief: %+v, %v, %d observations", record, err, observations)
+	}
+}
+
+func TestWaitRechecksAfterQueryCrossesDeadline(t *testing.T) {
+	f := submittedFixture(t)
+	clock := &fakeClock{time: time.Unix(1, 0)}
+	clock.install(&f.terminal)
+	checks := 0
+	f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+		checks++
+		if checks == 1 {
+			clock.time = clock.time.Add(2 * time.Second)
+			return sample{state: "working", seq: "11"}.observe(terminal, pending)
+		}
+		return sample{state: "done", seq: "12"}.observe(terminal, pending)
+	}
+	mustInvoke(t, f.terminal, "worker", "wait", "run", "task", "-timeout", "1s")
+	if checks != 2 || !clock.time.Equal(time.Unix(3, 0)) {
+		t.Fatalf("wait checked %d times and finished at %v", checks, clock.time)
+	}
+}
