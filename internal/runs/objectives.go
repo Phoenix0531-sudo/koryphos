@@ -168,24 +168,15 @@ func (r *Run) Objectives() ([]ObjectiveStatus, error) {
 }
 
 func (loc taskLocation) checkCurrent(accepted taskLocation) (*bool, string) {
-	tree := loc.task.Tree
-	root, err := git(tree, "rev-parse", "--show-toplevel")
-	if err != nil {
+	evidence := newEvidence(loc.run)
+	actual, err := evidence.taskCheckout(loc.task)
+	if errors.Is(err, errCheckoutProbe) {
 		return nil, err.Error()
 	}
-	common, err := commonDir(tree)
-	if err != nil {
-		return nil, err.Error()
-	}
-	head, err := git(tree, "rev-parse", "--verify", "HEAD")
-	if err != nil {
-		return nil, err.Error()
-	}
-	current := samePath(tree, root) && samePath(common, loc.run.Repo) && head == accepted.task.Reviewed
+	current := err == nil && actual.head == accepted.task.Reviewed && accepted.task.State == "reviewed"
 	if !current {
 		return &current, ""
 	}
-	evidence := newEvidence(loc.run)
 	for _, source := range []taskLocation{loc, accepted} {
 		if source.run != evidence.run {
 			evidence = newEvidence(source.run)
