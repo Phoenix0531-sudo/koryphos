@@ -22,6 +22,18 @@ func (s Settings) withHarnessDefaults() Settings {
 	return s
 }
 
+var (
+	codexEfforts  = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+	claudeEfforts = []string{"low", "medium", "high", "xhigh", "max"}
+)
+
+func allowedValue(name, value string, allowed ...string) error {
+	if value != "" && !oneOf(value, allowed...) {
+		return fmt.Errorf("unsupported %s %q. Accepted values are %s", name, value, strings.Join(allowed, ", "))
+	}
+	return nil
+}
+
 func (s Settings) validateValues() error {
 	for _, field := range []struct{ name, value string }{
 		{"account", s.Account},
@@ -30,12 +42,18 @@ func (s Settings) validateValues() error {
 		{"workflow", s.Workflow},
 	} {
 		if field.value != "" && !identifier.MatchString(field.value) {
-			return fmt.Errorf("%s must be an identifier", field.name)
+			if err := s.harnessValueError(field.name, field.value); err != nil {
+				return err
+			}
+			return fmt.Errorf("%s %q must be an identifier (letters, digits, underscores and hyphens, with no leading hyphen)", field.name, field.value)
 		}
 	}
 	if strings.HasPrefix(s.Model, "-") || strings.TrimSpace(s.Model) != s.Model ||
 		strings.ContainsFunc(s.Model, unicode.IsControl) {
-		return fmt.Errorf("invalid model argument")
+		if err := s.harnessValueError("model", s.Model); err != nil {
+			return err
+		}
+		return fmt.Errorf("invalid model %q. Use a model name without a leading hyphen, surrounding whitespace or control characters", s.Model)
 	}
 	for _, field := range []struct {
 		name, value string
@@ -43,61 +61,70 @@ func (s Settings) validateValues() error {
 	}{
 		{"harness", s.Harness, []string{"codex", "claude", "opencode"}},
 		{"mode", s.Mode, []string{"interactive", "exec"}},
-		{"speed", s.Speed, []string{"fast"}},
-		{"effort", s.Effort, []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}},
+		{"speed", s.Speed, []string{"normal", "fast"}},
+		{"effort", s.Effort, codexEfforts},
 		{"sandbox", s.Sandbox, []string{"workspace-write", "read-only", "default", "acceptEdits", "plan", "dontAsk"}},
 		{"placement", s.Placement, []string{"tab", "right", "down"}},
 	} {
-		if field.value != "" && !oneOf(field.value, field.allowed...) {
-			return fmt.Errorf("unsupported %s %q", field.name, field.value)
+		if err := allowedValue(field.name, field.value, field.allowed...); err != nil {
+			if harnessErr := s.harnessValueError(field.name, field.value); harnessErr != nil {
+				return harnessErr
+			}
+			return err
 		}
 	}
 	if s.Concurrency < 0 {
-		return fmt.Errorf("concurrency must be positive")
+		return fmt.Errorf("invalid concurrency %d. Use a positive integer", s.Concurrency)
+	}
+	return nil
+}
+
+func (s Settings) harnessValueError(name, value string) error {
+	if oneOf(s.Harness, "claude", "opencode") {
+		switch name {
+		case "account", "native_profile", "speed":
+			return fmt.Errorf("%s %q is Codex-only. Omit %s for %s", name, value, name, s.Harness)
+		case "mode":
+			return allowedValue(s.Harness+" mode", value, "interactive")
+		}
+	}
+	switch s.Harness {
+	case "codex":
+		if name == "sandbox" {
+			return allowedValue("Codex sandbox", value, "workspace-write", "read-only")
+		}
+	case "claude":
+		switch name {
+		case "sandbox":
+			return allowedValue("Claude sandbox (permission mode)", value, "default", "acceptEdits", "plan", "dontAsk")
+		case "effort":
+			return allowedValue("Claude effort", value, claudeEfforts...)
+		}
+	case "opencode":
+		if oneOf(name, "effort", "sandbox", "model") {
+			return fmt.Errorf("opencode does not support %s %q. Omit %s for opencode", name, value, name)
+		}
 	}
 	return nil
 }
 
 func (s Settings) validate() error {
-	if err := s.validateValues(); err != nil {
-		return err
+	type field struct{ name, value string }
+	fields := []field{{"account", s.Account}, {"native_profile", s.NativeProfile}, {"speed", s.Speed}, {"mode", s.Mode}}
+	sandbox, effort := field{"sandbox", s.Sandbox}, field{"effort", s.Effort}
+	if s.Harness == "opencode" {
+		fields = append(fields, effort, sandbox, field{"model", s.Model})
+	} else {
+		fields = append(fields, sandbox, effort)
 	}
-	switch s.Harness {
-	case "codex":
-		switch {
-		case !oneOf(s.Sandbox, "workspace-write", "read-only"):
-			return fmt.Errorf("unsupported Codex sandbox %q", s.Sandbox)
-		case s.Effort == "max":
-			return fmt.Errorf("unsupported Codex effort %q", s.Effort)
-		}
-	case "claude", "opencode":
-		for _, field := range []struct{ name, value string }{
-			{"account", s.Account}, {"native_profile", s.NativeProfile}, {"speed", s.Speed},
-		} {
-			if field.value != "" {
-				return fmt.Errorf("%s does not support %s", s.Harness, field.name)
-			}
-		}
-		if s.Mode != "interactive" {
-			return fmt.Errorf("%s does not support mode %q", s.Harness, s.Mode)
-		}
-		if s.Harness == "claude" {
-			if s.Sandbox != "" && !oneOf(s.Sandbox, "default", "acceptEdits", "plan", "dontAsk") {
-				return fmt.Errorf("unsupported Claude permission mode %q", s.Sandbox)
-			}
-			if s.Effort != "" && !oneOf(s.Effort, "low", "medium", "high", "xhigh", "max") {
-				return fmt.Errorf("unsupported Claude effort %q", s.Effort)
-			}
-		} else {
-			if s.Effort != "" || s.Sandbox != "" {
-				return fmt.Errorf("opencode does not support effort or sandbox")
-			}
-			if s.Model != "" {
-				return fmt.Errorf("opencode model overrides are unsupported: launcher capability cannot be verified")
+	for _, field := range fields {
+		if field.value != "" {
+			if err := s.harnessValueError(field.name, field.value); err != nil {
+				return err
 			}
 		}
 	}
-	return nil
+	return s.validateValues()
 }
 
 func oneOf(value string, allowed ...string) bool {
@@ -176,7 +203,10 @@ func (s Settings) codexArgs(argv []string, dir, report string) []string {
 	if s.Effort != "" {
 		argv = append(argv, "-c", "model_reasoning_effort="+s.Effort)
 	}
-	if s.Speed == "fast" {
+	switch s.Speed {
+	case "normal":
+		argv = append(argv, "-c", "service_tier=default")
+	case "fast":
 		argv = append(argv, "-c", "service_tier=fast")
 	}
 	if s.Mode == "exec" {

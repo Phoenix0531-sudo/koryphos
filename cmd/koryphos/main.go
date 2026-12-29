@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,7 +16,8 @@ import (
 	"github.com/curedbylethe/koryphos/internal/runs"
 )
 
-const usage = `koryphos help | version | doctor | init
+const usage = `koryphos help | version | init
+koryphos doctor [-profile NAME]
 koryphos profiles list
 koryphos skill install DIR
 koryphos run create RUN [-limit N]
@@ -96,18 +98,43 @@ func (c cli) command(args []string) (any, error) {
 			}{version}, nil
 		}
 	case "doctor":
-		if len(args) == 1 {
-			evidence, err := c.terminal.doctor()
-			available := map[string]bool{}
-			for _, name := range []string{"git", "codex", "claude", "opencode"} {
-				path, lookupErr := exec.LookPath(name)
-				available[name] = lookupErr == nil && filepath.IsAbs(path)
-			}
-			return struct {
-				Transport string          `json:"transport"`
-				Available map[string]bool `json:"available"`
-			}{evidence, available}, err
+		set := flags("doctor")
+		name := set.String("profile", "", "check a worker profile")
+		if err := parse(set, args[1:]); err != nil {
+			return nil, err
 		}
+		evidence, transportErr := c.terminal.doctor()
+		available := map[string]bool{}
+		for _, name := range []string{"git", "codex", "claude", "opencode"} {
+			path, lookupErr := exec.LookPath(name)
+			available[name] = lookupErr == nil && filepath.IsAbs(path)
+		}
+		result := struct {
+			Transport string          `json:"transport"`
+			Available map[string]bool `json:"available"`
+			*profile.CheckResult
+		}{Transport: evidence, Available: available}
+		if set.NFlag() == 0 {
+			return result, transportErr
+		}
+		root, err := gitRoot(".")
+		if err != nil {
+			return nil, err
+		}
+		check, err := profile.CheckProfile(context.Background(), root, *name)
+		if err != nil {
+			return nil, err
+		}
+		result.CheckResult = &check
+		for _, item := range check.Checks {
+			if item.Status == "failed" {
+				return nil, resultError{errors.Join(errors.New("profile check failed"), transportErr), result, 1}
+			}
+		}
+		if transportErr != nil {
+			return nil, resultError{transportErr, result, 1}
+		}
+		return result, nil
 	case "init", "profiles":
 		if (args[0] == "init" && len(args) == 1) ||
 			(args[0] == "profiles" && len(args) == 2 && args[1] == "list") {
