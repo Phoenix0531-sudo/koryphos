@@ -123,10 +123,10 @@ func Start(name, pane, placement, dir, harness string, argv []string) (Terminal,
 		return t, fmt.Errorf("decode cmux start: %w", err)
 	}
 	t, err = launch.terminal(name)
-	t.Harness = harness
 	if err != nil {
 		return t, err
 	}
+	t.Harness = harness
 	if placement == "" || placement == "tab" {
 		if t.Pane != pane {
 			return Terminal{Name: name, Status: "starting"}, errors.New("cmux start returned a different pane for tab placement")
@@ -181,7 +181,10 @@ func (r launchRecord) terminal(name string) (Terminal, error) {
 	t.Workspace = first(r.Workspace, r.WorkspaceID)
 	t.Reply = r.Reason
 	t.Exit = r.ExitStatus
-	return t, t.validate()
+	if err := t.validate(); err != nil {
+		return Terminal{Name: name, Status: "starting"}, err
+	}
+	return t, nil
 }
 
 func (r launchRecord) state() string {

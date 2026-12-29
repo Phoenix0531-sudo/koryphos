@@ -218,6 +218,38 @@ func TestStartRejectsWrongPaneForTabPlacement(t *testing.T) {
 	}
 }
 
+func TestStartRejectsIncompleteIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stdout string
+	}{
+		{
+			name:   "missing fields",
+			stdout: fmt.Sprintf(`{"terminal_id":%q,"pane_id":%q,"state":"ready"}`, id, pane),
+		},
+		{
+			name:   "invalid terminal id",
+			stdout: fmt.Sprintf(`{"terminal_id":"bad","tab_id":%q,"pane_id":%q,"workspace_id":%q,"state":"ready"}`, tab, pane, workspace),
+		},
+		{
+			name:   "conflicting terminal id",
+			stdout: fmt.Sprintf(`{"terminal":%q,"terminal_id":"term_other","tab_id":%q,"pane_id":%q,"workspace_id":%q,"state":"ready"}`, id, tab, pane, workspace),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			argv := []string{"/usr/bin/env"}
+			step := startStep(dir, "tab", "ready", 0, argv)
+			step.Stdout = tc.stdout
+			useFake(t, step)
+			got, err := Start(name, pane, "tab", dir, "codex", argv)
+			if err == nil || got != (Terminal{Name: name, Status: "starting"}) {
+				t.Fatalf("Start = %+v, %v; want a provisional result without terminal identity and an error", got, err)
+			}
+		})
+	}
+}
+
 func TestInspectRejectsIdentityDisagreement(t *testing.T) {
 	row := listRow("idle")
 	wrongShow := show(true, "running", "")
