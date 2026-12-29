@@ -166,7 +166,7 @@ func (r *Run) Objectives() ([]ObjectiveStatus, error) {
 		}
 		if h.accepted.task != nil {
 			status.AcceptedRevision = h.accepted.task.Reviewed
-			status.Current, status.CurrentError = h.current.checkCurrent(status.AcceptedRevision)
+			status.Current, status.CurrentError = h.current.checkCurrent(h.accepted)
 		}
 		slices.SortFunc(status.ExtraRounds, func(a, b ExtraRound) int {
 			return cmp.Or(cmp.Compare(a.Round, b.Round), strings.Compare(a.Reason, b.Reason))
@@ -177,7 +177,7 @@ func (r *Run) Objectives() ([]ObjectiveStatus, error) {
 	return statuses, nil
 }
 
-func (loc taskLocation) checkCurrent(revision string) (*bool, string) {
+func (loc taskLocation) checkCurrent(accepted taskLocation) (*bool, string) {
 	tree := loc.task.Tree
 	root, err := git(tree, "rev-parse", "--show-toplevel")
 	if err != nil {
@@ -191,14 +191,20 @@ func (loc taskLocation) checkCurrent(revision string) (*bool, string) {
 	if err != nil {
 		return nil, err.Error()
 	}
-	current := samePath(tree, root) && samePath(common, loc.run.Repo) && head == revision
+	current := samePath(tree, root) && samePath(common, loc.run.Repo) && head == accepted.task.Reviewed
 	if !current {
 		return &current, ""
 	}
-	err = newEvidence(loc.run).dependencies(loc.task)
-	if errors.Is(err, errCheckoutProbe) {
-		return nil, err.Error()
+	evidence := newEvidence(loc.run)
+	for _, source := range []taskLocation{loc, accepted} {
+		if source.run != evidence.run {
+			evidence = newEvidence(source.run)
+		}
+		err := evidence.dependencies(source.task)
+		if errors.Is(err, errCheckoutProbe) {
+			return nil, err.Error()
+		}
+		current = current && err == nil
 	}
-	current = err == nil
 	return &current, ""
 }

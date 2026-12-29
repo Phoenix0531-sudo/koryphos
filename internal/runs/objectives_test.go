@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -217,7 +218,7 @@ func TestObjectiveStatusAcrossReplacementAndDependencyChange(t *testing.T) {
 
 	tree := filepath.Join(t.TempDir(), "implementation")
 	testGit(t, repo, "worktree", "add", "-b", "implementation", tree)
-	original := reserveTask(t, r.ID, "implementation", tree, dependency.ID)
+	original := reserveTask(t, r.ID, "implementation", tree)
 	reviewTask(t, r.ID, original.ID, original.Start)
 	r, err := Reserve(r.ID, Reservation{
 		ID: "replacement", Tree: tree, Replaces: original.ID, Deps: []string{dependency.ID},
@@ -240,4 +241,62 @@ func TestObjectiveStatusAcrossReplacementAndDependencyChange(t *testing.T) {
 	checkCurrent(true)
 	testGit(t, repo, "commit", "--allow-empty", "-m", "Change accepted dependency")
 	checkCurrent(false)
+}
+
+func TestObjectiveStatusUsesAcceptingRunDependencies(t *testing.T) {
+	repo := testRepo(t)
+	first := testRun(t, repo, 4)
+	dependency := reserveTask(t, first.ID, "dependency", repo)
+	reviewTask(t, first.ID, dependency.ID, dependency.Start)
+	tree := filepath.Join(t.TempDir(), "implementation")
+	testGit(t, repo, "worktree", "add", "-b", "implementation", tree)
+	original := reserveTask(t, first.ID, "implementation", tree, dependency.ID)
+	reviewTask(t, first.ID, original.ID, original.Start)
+	second := anotherRun(t, "second", repo, 4)
+	replacement := mustReserve(t, second.ID, Reservation{
+		ID: "replacement", Tree: tree, Replaces: first.ID + "/" + original.ID,
+	})
+	snapshot, err := Load(second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool, probeError string) {
+		t.Helper()
+		objectives, err := snapshot.Objectives()
+		if err != nil || len(objectives) != 1 {
+			t.Fatalf("status = %+v, %v", objectives, err)
+		}
+		status := objectives[0]
+		if status.CurrentTask != second.ID+"/"+replacement.ID || status.AcceptedRevision != original.Start {
+			t.Fatalf("replacement objective = %+v", status)
+		}
+		if probeError != "" {
+			if status.Current != nil || !strings.Contains(status.CurrentError, probeError) {
+				t.Fatalf("replacement objective = %+v, want probe error %q", status, probeError)
+			}
+		} else if status.Current == nil || *status.Current != want || status.CurrentError != "" {
+			t.Fatalf("replacement objective = %+v, want current %v", status, want)
+		}
+	}
+	check(true, "")
+	testGit(t, repo, "commit", "--allow-empty", "-m", "Change accepted dependency")
+	check(false, "")
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(`#!/bin/sh
+if [ "$1" = symbolic-ref ]; then
+    echo 'fixture dependency Git failure' >&2
+    exit 42
+fi
+exec "$KORY_RUNS_TEST_GIT" "$@"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KORY_RUNS_TEST_GIT", realGit)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	check(false, "fixture dependency Git failure")
 }
