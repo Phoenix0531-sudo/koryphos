@@ -16,16 +16,19 @@ import (
 )
 
 type terminalAPI struct {
-	doctor  func() (string, error)
-	start   func(string, string, string, string, string, []string) (transport.Terminal, error)
-	inspect func(transport.Terminal, bool) (transport.Terminal, error)
-	send    func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
-	now     func() time.Time
-	sleep   func(time.Duration)
-	read    func(transport.Terminal) (string, error)
+	process     func(string) transport.ProcessIdentity
+	processGone func(transport.ProcessIdentity) (bool, error)
+	doctor      func() (string, error)
+	start       func(string, string, string, string, string, []string) (transport.Terminal, error)
+	inspect     func(transport.Terminal, bool) (transport.Terminal, error)
+	send        func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
+	now         func() time.Time
+	sleep       func(time.Duration)
+	read        func(transport.Terminal) (string, error)
 }
 
 var systemTerminal = terminalAPI{
+	process: transport.TerminalProcess, processGone: transport.ProcessIdentity.Gone,
 	doctor: transport.Doctor, start: transport.Start, inspect: transport.Inspect,
 	send: transport.Send, read: transport.Read, now: time.Now, sleep: time.Sleep,
 }
@@ -52,6 +55,7 @@ const (
 
 type terminalRecord struct {
 	transport.Terminal
+	transport.ProcessIdentity
 	Dispatch         string `json:"dispatch,omitempty"`
 	Turn             string `json:"turn,omitempty"`
 	BaselineState    string `json:"baseline_state,omitempty"`
@@ -121,12 +125,18 @@ func (c cli) observe(record terminalRecord) (transport.Terminal, error) {
 	return observed, verifyTerminal(record.Terminal, observed, err)
 }
 
-func recordLaunch(runID, taskID string, terminal transport.Terminal, launchErr error) (*runs.Task, error) {
+func (c cli) recordLaunch(runID, taskID string, terminal transport.Terminal, launchErr error) (*runs.Task, error) {
+	record := terminalRecord{Terminal: terminal, Dispatch: pending, Turn: notStarted}
+	if terminal.ID != "" && c.terminal.process != nil {
+		record.ProcessIdentity = c.terminal.process(terminal.ID)
+	}
 	return updateTask(runID, taskID, func(task *runs.Task) error {
+		if task.State == "retired" {
+			return errors.New("worker retired during launch")
+		}
 		if len(task.Terminal) != 0 {
 			return errors.New("worker already has a recorded terminal")
 		}
-		record := terminalRecord{Terminal: terminal, Dispatch: pending, Turn: notStarted}
 		if task.State == "reserved" || task.State == "uncertain" {
 			cause := ""
 			if launchErr != nil {
@@ -134,7 +144,7 @@ func recordLaunch(runID, taskID string, terminal transport.Terminal, launchErr e
 			}
 			switch {
 			case terminal.ID == "":
-				task.State, task.Blocker = "uncertain", "launch did not confirm a terminal"+cause+". Locate the worker "+workerName(runID, task.ID)+" before starting another"
+				task.State, task.Blocker = "uncertain", "launch did not confirm a terminal"+cause+". Locate the worker or use a separate worktree for a replacement"
 			case launchErr != nil:
 				task.State, task.Blocker = "uncertain", "launch returned an error with a terminal identity"+cause+". Run worker inspect or resume"
 			default:
@@ -211,7 +221,7 @@ func recordSubmission(runID string, claimed *runs.Task, record terminalRecord) (
 		if err != nil {
 			return err
 		}
-		if current.Dispatch != sending || task.Attempt != claimed.Attempt || !sameTerminal(record.Terminal, current.Terminal) {
+		if task.State == "retired" || current.Dispatch != sending || task.Attempt != claimed.Attempt || !sameTerminal(record.Terminal, current.Terminal) {
 			return errors.New("worker dispatch record changed during submission")
 		}
 		// An observation made while send was in flight may already include the turn.
@@ -337,6 +347,9 @@ func recordObservation(runID string, previous *runs.Task, record terminalRecord,
 		if !sameSnapshot(task, previous) {
 			return errObservationConflict
 		}
+		if task.State == "retired" {
+			return nil
+		}
 		applyObservation(task, &record, observationErr)
 		if resultReason != "" {
 			task.Blocker = resultReason
@@ -368,14 +381,14 @@ func applyObservation(task *runs.Task, record *terminalRecord, observationErr er
 func observationOutcome(record terminalRecord, observationErr error) (state, reason string) {
 	switch {
 	case record.Dispatch == sending || record.Dispatch == "":
-		return "uncertain", "brief submission is unconfirmed. Verify terminal exit before reporting with -confirm-stopped"
+		return "uncertain", "brief submission is unconfirmed. Verify the worker stopped before retiring it"
 	case observationErr != nil:
 		return "uncertain", "cannot confirm terminal state: " + strings.Join(strings.Fields(observationErr.Error()), " ") + ". Run resume to recheck"
 	case record.Status == "exited":
-		if record.Turn == notStarted || record.Turn == running {
-			return "failed", "terminal exited. Inspect the work and report with -confirm-stopped"
+		if record.Turn == finished {
+			return "failed", "terminal exited after the turn finished. Inspect the work and report the outcome"
 		}
-		return "failed", "terminal exited. Inspect the work and report the verified outcome"
+		return "failed", "terminal exited before the turn finished. Use worker retire, or verify the work and report with -confirm-stopped"
 	case record.Status == "unknown" || record.Status == "":
 		return "uncertain", "terminal state is unknown. Run worker inspect or resume"
 	case record.Status == "blocked":
@@ -407,6 +420,9 @@ func observationOutcome(record terminalRecord, observationErr error) (state, rea
 
 func (c cli) wait(runID, taskID string, timeout time.Duration) (*runs.Task, error) {
 	task, err := loadTask(runID, taskID)
+	if err == nil {
+		err = rejectRetired(task)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -421,12 +437,22 @@ func (c cli) wait(runID, taskID string, timeout time.Duration) (*runs.Task, erro
 	return c.pollWorker(runID, task, record, timeout, nil)
 }
 
+func rejectRetired(task *runs.Task) error {
+	if task.State == "retired" {
+		return fmt.Errorf("task %q is retired", task.ID)
+	}
+	return nil
+}
+
 func needsAttention(state string, record terminalRecord) bool {
 	return state == "blocked" || state == "failed" || state == "uncertain" ||
 		record.Dispatch == stopped || record.Turn == ended || record.Turn == turnError
 }
 
 func observedResult(task *runs.Task, err error) (*runs.Task, error) {
+	if err == nil {
+		err = rejectRetired(task)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -451,6 +477,9 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 	failures := 0
 	for {
 		current, err := loadTask(runID, task.ID)
+		if err == nil {
+			err = rejectRetired(current)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -569,6 +598,9 @@ func (c cli) resume(runID string) (*runs.Run, error) {
 	sort.Strings(ids)
 	for _, id := range ids {
 		task := run.Tasks[id]
+		if task.State == "retired" {
+			continue
+		}
 		record, err := recordedTerminal(task)
 		if err != nil {
 			if _, err := markUnrecorded(runID, task); err != nil {
@@ -595,7 +627,7 @@ func markUnrecorded(runID string, previous *runs.Task) (*runs.Task, error) {
 				fallthrough
 			case "reserved", "active", "blocked":
 				task.State = "uncertain"
-				task.Blocker = "launch has no verifiable terminal identity for " + workerName(runID, task.ID) + ". Locate the worker before starting another"
+				task.Blocker = "launch has no verifiable terminal identity for " + workerName(runID, task.ID) + ". Locate the worker or use a separate worktree for a replacement"
 			}
 		}
 		return nil

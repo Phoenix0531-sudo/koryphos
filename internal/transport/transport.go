@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -228,11 +229,12 @@ type agentRow struct {
 }
 
 type terminalRecord struct {
-	ID         string `json:"id"`
-	Tab        string `json:"tab_id"`
-	Running    *bool  `json:"running"`
-	Lifecycle  string `json:"lifecycle"`
-	ExitStatus *int   `json:"exit_status"`
+	ID         string   `json:"id"`
+	Tab        string   `json:"tab_id"`
+	Tabs       []string `json:"tab_ids"`
+	Running    *bool    `json:"running"`
+	Lifecycle  string   `json:"lifecycle"`
+	ExitStatus *int     `json:"exit_status"`
 	Exit       struct {
 		Outcome struct {
 			Code *int `json:"code"`
@@ -253,6 +255,9 @@ func Inspect(t Terminal, pending bool) (Terminal, error) {
 // ErrIdentity marks an identity failure that polling cannot safely retry.
 var ErrIdentity = errors.New("terminal identity could not be verified")
 
+// ErrTerminalMissing means the terminal is missing or its tab has closed.
+var ErrTerminalMissing = errors.New("terminal not found")
+
 type programStatus struct {
 	App      string `json:"app"`
 	ID       string `json:"id"`
@@ -269,9 +274,17 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	}
 	var record terminalRecord
 	if err := c.readJSON(&record, "terminal", t.ID, "show"); err != nil {
+		var exit *exec.ExitError
+		if errors.Is(err, ErrIdentity) && errors.As(err, &exit) && exit.Exited() {
+			err = fmt.Errorf("%w: %w", ErrTerminalMissing, err)
+		}
 		return t, err
 	}
-	if record.ID != t.ID || record.Tab != t.Tab {
+	// cmux can retain the terminal record after closing its last tab.
+	if record.ID == t.ID && record.Tab == "" && record.Tabs != nil && len(record.Tabs) == 0 {
+		return t, fmt.Errorf("%w: %w: tab was closed for %q", ErrIdentity, ErrTerminalMissing, t.ID)
+	}
+	if record.ID != t.ID || (record.Tab != t.Tab && !slices.Contains(record.Tabs, t.Tab)) {
 		return t, fmt.Errorf("%w: mismatched cmux show record for %q", ErrIdentity, t.ID)
 	}
 	harness := first(t.Harness, "codex")

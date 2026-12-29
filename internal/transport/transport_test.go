@@ -327,9 +327,50 @@ func TestInspectMissingSelector(t *testing.T) {
 	useFake(t, fault, show(true, "running", ""), list(listRow("idle")),
 		fakeStep{Exit: 1, Stdout: `{"code":"resource.not_found"}`, Args: []string{"--json", "terminal", id, "status"}})
 	for _, pending := range []bool{true, false} {
-		if got, err := Inspect(worker(), pending); !errors.Is(err, ErrIdentity) || got.Status != "unknown" {
+		if got, err := Inspect(worker(), pending); !errors.Is(err, ErrIdentity) ||
+			errors.Is(err, ErrTerminalMissing) != pending || got.Status != "unknown" {
 			t.Fatalf("Inspect = %+v, %v", got, err)
 		}
+	}
+}
+
+func TestInspectClosedTabAndAlternateTabs(t *testing.T) {
+	for _, tc := range []struct {
+		name, terminalID, tabFields string
+		closed, attached            bool
+	}{
+		{"closed", id, `"tab_id":null,"tab_ids":[]`, true, false},
+		{"different terminal", "term_other", `"tab_id":null,"tab_ids":[]`, false, false},
+		{"incomplete record", id, `"tab_id":null`, false, false},
+		{"other tab", id, `"tab_id":"tab_other","tab_ids":["tab_other"]`, false, false},
+		{"other primary and recorded alternate", id, fmt.Sprintf(`"tab_id":"tab_other","tab_ids":["tab_other",%q]`, tab), false, true},
+		{"recorded tab without primary", id, fmt.Sprintf(`"tab_id":null,"tab_ids":[%q]`, tab), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := []fakeStep{{
+				Args:   []string{"--json", "terminal", id, "show"},
+				Stdout: fmt.Sprintf(`{"id":%q,"running":true,"lifecycle":"running",%s}`, tc.terminalID, tc.tabFields),
+			}}
+			if tc.attached {
+				steps = append(steps, list(listRow("idle")), status(`[{"app":"codex","state":"idle","updated_seq":"1"}]`))
+			}
+			useFake(t, steps...)
+			got, err := Inspect(worker(), false)
+			switch {
+			case tc.attached:
+				if err != nil || got.Status != "idle" || got.Tab != tab {
+					t.Fatalf("Inspect = %+v, %v; want recorded tab at idle", got, err)
+				}
+			case tc.closed:
+				if !errors.Is(err, ErrTerminalMissing) || got.Status != "unknown" || !strings.Contains(err.Error(), "tab was closed") {
+					t.Fatalf("Inspect = %+v, %v; want closed tab", got, err)
+				}
+			default:
+				if !errors.Is(err, ErrIdentity) || errors.Is(err, ErrTerminalMissing) || got.Status != "unknown" {
+					t.Fatalf("Inspect = %+v, %v; want identity error", got, err)
+				}
+			}
+		})
 	}
 }
 

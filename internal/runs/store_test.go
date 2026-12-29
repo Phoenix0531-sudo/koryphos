@@ -37,8 +37,8 @@ func TestConcurrentReservations(t *testing.T) {
 				go func() {
 					defer group.Done()
 					<-start
-					_, err := Update(r.ID, func(r *Run) error {
-						return r.Reserve(id, repo, id, nil, nil)
+					_, err := Reserve(r.ID, Reservation{
+						ID: id, Tree: repo, Brief: id, Config: json.RawMessage(`{"sandbox":"read-only"}`),
 					})
 					results <- err
 				}()

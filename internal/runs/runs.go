@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -37,6 +38,9 @@ type Task struct {
 	Deps        []string        `json:"deps"`
 	Attempt     int             `json:"attempt"`
 	Config      json.RawMessage `json:"config,omitempty"`
+	Access      string          `json:"access,omitempty"`
+	Replaces    string          `json:"replaces,omitempty"`
+	Handoff     *Handoff        `json:"handoff,omitempty"`
 	Terminal    json.RawMessage `json:"terminal,omitempty"`
 	CreatedAt   time.Time       `json:"created_at"`
 	UpdatedAt   time.Time       `json:"updated_at"`
@@ -44,17 +48,38 @@ type Task struct {
 	StaleReason string          `json:"stale_reason,omitempty"`
 }
 
-// Reserve records one attempt and writes its brief as a private file.
-// Call it inside Update to hold the run lock through ledger publication.
-func (r *Run) Reserve(id, tree, brief string, deps []string, config json.RawMessage) error {
-	return r.ReserveLimited(id, tree, brief, deps, config, r.Limit)
+// Reservation describes one worker start. A zero limit uses the run's limit.
+type Reservation struct {
+	ID, Tree, Brief string
+	Deps            []string
+	Config          json.RawMessage
+	Limit           int
+	Replaces        string
 }
-func (r *Run) ReserveLimited(id, tree, brief string, deps []string, config json.RawMessage, limit int) error {
+
+// Reserve claims a worktree and publishes the task under the state lock.
+func Reserve(runID string, request Reservation) (*Run, error) {
+	dir, err := Dir(runID)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRunDir(dir); err != nil {
+		return nil, err
+	}
+	lock, err := lockFile(filepath.Join(filepath.Dir(dir), ".reserve.lock"))
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	return Update(runID, func(r *Run) error {
+		return r.reserve(request)
+	})
+}
+
+func (r *Run) reserve(request Reservation) error {
+	id, tree, brief, deps, config, limit := request.ID, request.Tree, request.Brief, request.Deps, request.Config, request.Limit
 	if err := checkName(id); err != nil {
 		return err
-	}
-	if r.dir == "" || r.Tasks == nil {
-		return fmt.Errorf("reservation requires an initialized run")
 	}
 	if _, exists := r.Tasks[id]; exists {
 		return fmt.Errorf("task %q already exists", id)
@@ -68,10 +93,10 @@ func (r *Run) ReserveLimited(id, tree, brief string, deps []string, config json.
 			inFlight++
 		}
 	}
-	limit = min(limit, r.Limit)
-	if inFlight >= limit {
-		return fmt.Errorf("run %q has reached its concurrency limit of %d", r.ID, limit)
+	if limit == 0 {
+		limit = r.Limit
 	}
+	limit = min(limit, r.Limit)
 
 	evidence := newEvidence(r)
 	seen := make(map[string]bool, len(deps))
@@ -91,6 +116,17 @@ func (r *Run) ReserveLimited(id, tree, brief string, deps []string, config json.
 	if err != nil {
 		return err
 	}
+	access := configuredAccess(config)
+	replaces, handoff, err := r.readHandoff(request.Replaces)
+	if err != nil {
+		return err
+	}
+	if err := r.checkOwnership(actual.root, access); err != nil {
+		return err
+	}
+	if inFlight >= limit {
+		return fmt.Errorf("run %q has reached its concurrency limit of %d", r.ID, limit)
+	}
 	path, err := writeBrief(r.dir, id, brief)
 	if err != nil {
 		return err
@@ -99,7 +135,8 @@ func (r *Run) ReserveLimited(id, tree, brief string, deps []string, config json.
 	r.Tasks[id] = &Task{
 		ID: id, Tree: actual.root, Branch: actual.branch, Start: actual.head,
 		Brief: path, State: "reserved", Deps: slices.Clone(deps), Attempt: 1,
-		Config: slices.Clone(config), CreatedAt: now, UpdatedAt: now,
+		Config: slices.Clone(config), Access: access, Replaces: replaces, Handoff: handoff,
+		CreatedAt: now, UpdatedAt: now,
 	}
 	return nil
 }
@@ -138,6 +175,28 @@ func writeBrief(dir, id, brief string) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+// Retire releases a task's reservation after the caller verifies worker eligibility.
+func (r *Run) Retire(id, reason string) error {
+	if err := checkName(id); err != nil {
+		return err
+	}
+	task := r.Tasks[id]
+	if task == nil {
+		return fmt.Errorf("unknown task %q", id)
+	}
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("task %q needs a retirement reason", id)
+	}
+	switch task.State {
+	case "reserved", "active", "blocked", "uncertain", "failed", "stale":
+	default:
+		return fmt.Errorf("cannot retire task %q in state %s", id, task.State)
+	}
+	task.State, task.Blocker = "retired", reason
+	task.UpdatedAt = time.Now().UTC()
+	return nil
 }
 
 // Review records the explicitly supplied full HEAD of a reported task.
@@ -184,7 +243,7 @@ func (r *Run) Reconcile() error {
 	evidence := newEvidence(r)
 	stale := make(map[*Task]error)
 	for _, task := range r.Tasks {
-		if task.State == "stale" {
+		if task.State == "stale" || task.State == "retired" {
 			continue
 		}
 		var err error
@@ -236,7 +295,7 @@ func (e *gitEvidence) checkout(tree string) (checkout, error) {
 	result, ok := e.checkouts[tree]
 	if !ok {
 		result.value, result.err = readCheckout(tree)
-		if result.value.common != "" && result.value.common != e.run.Repo {
+		if result.value.common != "" && !samePath(result.value.common, e.run.Repo) {
 			result.err = fmt.Errorf("worktree %q belongs to Git repository %q, expected %q", tree, result.value.common, e.run.Repo)
 		} else if result.err != nil && !errors.Is(result.err, errInvalidCheckout) {
 			result.err = fmt.Errorf("%w: %w", errCheckoutProbe, result.err)
@@ -248,7 +307,7 @@ func (e *gitEvidence) checkout(tree string) (checkout, error) {
 
 func (e *gitEvidence) taskCheckout(task *Task) (checkout, error) {
 	actual, err := e.checkout(task.Tree)
-	if err != nil && !errors.Is(err, errCheckoutProbe) && actual.common != e.run.Repo {
+	if err != nil && !errors.Is(err, errCheckoutProbe) && !samePath(actual.common, e.run.Repo) {
 		return checkout{}, err
 	}
 	if (actual.root != "" && task.Tree != actual.root) ||

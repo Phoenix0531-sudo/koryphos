@@ -273,14 +273,14 @@ func checkConcurrentSend(t *testing.T, timeout bool) {
 
 func TestResumeInterruptedLaunch(t *testing.T) {
 	f := fixture(t, 3)
-	_, err := runs.Update("run", func(run *runs.Run) error {
-		return run.Reserve("crashed", f.repo, "brief", nil, json.RawMessage("{}"))
+	_, err := runs.Reserve("run", runs.Reservation{
+		ID: "crashed", Tree: f.repo, Brief: "brief", Config: json.RawMessage("{}"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustInvoke(t, f.terminal, "resume", "run")
-	if task := mustTask(t, "crashed"); task.State != "uncertain" || task.Blocker == "" {
+	if task := mustTask(t, "crashed"); task.State != "uncertain" || !strings.Contains(task.Blocker, "separate worktree") {
 		t.Fatalf("unrecorded launch was not recovered: %+v", task)
 	}
 }
@@ -398,6 +398,8 @@ func TestResumeDoesNotReopenFailedWorker(t *testing.T) {
 		return observed, nil
 	}
 	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
+	f.terminal.inspect = doneTerminal
+	mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
 	f.terminal.inspect = func(observed transport.Terminal, _ bool) (transport.Terminal, error) {
 		code := 7
 		observed.Status, observed.Exit = "exited", &code
@@ -677,6 +679,14 @@ case "$2 $3" in
 	'terminal term_fixture')
 		case "$4" in
 			show)
+                if [ "$KORY_CLI_TEST_EXIT_WHEN" = closed ]; then
+                    printf '{"id":"term_fixture","running":true,"lifecycle":"running","tab_id":null,"tab_ids":[]}\n'
+                    exit 0
+                fi
+				if [ "$KORY_CLI_TEST_EXIT_WHEN" = missing ]; then
+					printf '%s\n' '{"code":"selector.not_found"}' >&2
+					exit 1
+				fi
 				if [ "$KORY_CLI_TEST_EXIT_WHEN" = before ]; then
 					printf '{"id":"term_fixture","tab_id":"tab_fixture","running":false,"lifecycle":"exited","exit":{"outcome":{"code":7,"kind":"exit"}}}\n'
 					exit 0
