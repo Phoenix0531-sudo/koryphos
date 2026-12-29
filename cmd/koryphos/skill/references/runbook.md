@@ -1,46 +1,58 @@
 # Operate a local run
 
-Use an absolute path for each brief and worktree. Keep briefs private. Include objective, exact output, allowed files, prohibited actions, relevant dependencies, base, test command, live approval scope and escalation path. Ask for a final status of DONE, BLOCKED, NEEDS-DECISION, NEEDS-LIVE-SLOT, HANDOFF or FAILED with evidence. A status message starts verification.
+## Start work
 
-## Dispatch
-
-From a repository with a commit, check out an isolated writer and create the run once.
+From a Git checkout with a commit, give the writer a separate worktree. Use an absolute path for the brief. See the [implementation brief](implementation-brief.md).
 
 ```sh
 git worktree add -b feat/parser ../parser HEAD
 koryphos run create parser-run -limit 2
 koryphos worker start parser-run parser -brief "$HOME/briefs/parser.md" -tree ../parser -dry-run
 koryphos worker start parser-run parser -brief "$HOME/briefs/parser.md" -tree ../parser
-```
-
-Choose a named profile with `-profile`. Set an explicit pane when the manager has no caller context. Run independent starts as separate processes. Inspect a launch failure before taking further action. Never start the same work under a new ID to resolve a timeout.
-
-## Supervise
-
-```sh
 koryphos worker wait parser-run parser -timeout 60s
-koryphos worker inspect parser-run parser
-koryphos status parser-run
 ```
 
-A worker may be idle without delivering anything. Check the terminal, Git diff and tests. When blocked, inspect the prompt. After human approval check whether the original brief was submitted. For a pending dispatch, use the original file with no attempt flag. For a new instruction after confirmed submission, wait for idle and pass the next attempt number.
+Choose the profile with `-profile`. Set an explicit `-pane` when running outside cmux. Start independent tasks in parallel only within capacity and with separate writer worktrees. Wait for dependent tasks to be accepted and check their commits are in the next worker's base. Use `-after` to record the dependencies.
+
+## Read the state
+
+Use `koryphos worker inspect parser-run parser` to check the terminal. Retry a pending brief with send, the original brief file and no attempt flag. If submission is uncertain, reconcile the worker without replaying the brief. If delivery is submitted and the turn is `not_started`, check the terminal. Never resend. For a running turn, wait again. When Codex has a queued question, inspect the terminal and have a person answer it there. Then wait for the same turn.
+
+For a new instruction, check that the previous brief was submitted and the turn is over. When the worker is idle, use the next attempt number.
 
 ```sh
 koryphos worker send parser-run parser -next 2 -brief "$HOME/briefs/fix.md"
 ```
 
-Record what changed and which checks passed in a private report. Bind approval to the exact SHA you inspected. Verify it has not moved.
+## Recover a run or worker
 
 ```sh
-koryphos worker report parser-run parser -file "$HOME/briefs/result.md"
-koryphos worker review parser-run parser -revision "$reviewed_sha"
-koryphos worker start parser-run audit -after parser -tree ../parser -brief "$HOME/briefs/audit.md"
+koryphos resume parser-run
+koryphos status parser-run
 ```
 
-Keep audit read-only. Recheck the base before assigning another writer.
+Use the original state home and cmux instance. For each uncertain task, verify the terminal, worker and Git checkout against the ledger. Find a worker with no saved terminal ID by name and worktree. Keep reservations until you can account for the worker.
 
-## Replace the manager
+For a lost terminal, check whether the recorded process is still alive. If a brief was submitted but has yet to start, retire refuses at the prompt. Close the tab first and wait for the process to exit. The first retire can fail because the process lives for several more seconds after tab closure. If the terminal is gone and process identity is absent, independently verify the worker stopped before using `-confirm-stopped` with retire.
 
-Run `koryphos resume parser-run` with the original state home and cmux instance. Compare saved worktrees, task IDs and terminal IDs. Locate unresolved launches by name and cwd, then verify the exact terminal, worker and Git state manually. Never assume a lost response means a lost worker. Preserve unresolved records and the last report. Before replacing a stopped worker, save its revision, uncommitted changes, last instruction, remaining tests and review status. Release exclusive resources only after verifying the previous owner stopped using them.
+Inspect HEAD, the diff and untracked files before replacing a worker. Use the [handoff template](handoff.md). Retire the old task, then start a new one with `-replaces` in the same worktree.
 
-Prefer keeping the stopped worker's original worktree. If replacement requires a new checkout, save `git diff --binary HEAD` outside the tree, inventory untracked files with `git ls-files --others --exclude-standard`, and record the index separately when staging matters. Start from the identical commit. Run `git apply --check` before applying the patch. Copy only verified untracked deliverables. Compare the resulting diff and file contents to the original. Keep both trees until review passes.
+```sh
+koryphos worker retire parser-run parser -reason "replace stopped worker"
+koryphos worker start parser-run parser-new -replaces parser -tree ../parser -brief "$HOME/briefs/handoff.md"
+```
+
+## Record a response and review
+
+```sh
+koryphos worker result parser-run parser
+koryphos worker report parser-run parser
+```
+
+Result waits up to five seconds for a response after a finished Codex or Claude Code turn. Use inspect for OpenCode screen text. Verify the result against the actual work. Report can use a checked file via `-file`. After a verified exit, use `koryphos worker report RUN TASK -file FILE -confirm-stopped` for work the manager checked after an unfinished turn.
+
+Use `-reviews TASK` to link a reviewer to the task. Reuse the objective's existing rounds and decisions. See the [review brief](review-brief.md). Read the rounds, override reasons and accepted commit under `objectives` in status. Verify the report before accepting an exact commit.
+
+```sh
+koryphos worker review parser-run parser -revision "$reviewed_sha"
+```

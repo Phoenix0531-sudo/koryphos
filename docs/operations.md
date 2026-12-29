@@ -1,63 +1,116 @@
 # Run operations
 
+## Read the state
+
+Read the exit code with the saved task state, delivery (`terminal.dispatch`) and turn (`terminal.turn`). Exit codes 3 and 124 from worker commands include the task as JSON on stdout and the reason and next step on stderr. A dash means the column does not decide the action.
+
+| Exit code | Task state | Delivery | Turn | What happened | Next step |
+| --- | --- | --- | --- | --- | --- |
+| 0 | — | — | — | The command completed. A live start or send returns after delivery. | Use wait to check turn completion. |
+| 1 | — | — | — | A command failed. | Read the diagnostic. Check saved state before retrying an action. |
+| — | `reserved` | — | — | The run reserved a slot before launch. | Use resume and locate the worker before starting a replacement. |
+| 0 or 124 | `active` | `pending` | `not_started` | The brief has not been submitted. Exit 124 means the deadline passed. | Once the worker is ready, use send with the original brief and no attempt flag. |
+| 3 | `blocked` | `pending` | `not_started` | A dialog blocked delivery. | Have a person answer it in the terminal. Check that delivery is still pending, then send the original brief. |
+| 3 | `blocked` | `submitted` | — | A dialog stopped progress on the existing attempt. | Have a person answer it in the terminal, then use wait. |
+| 3 or — | `uncertain` | often `sending` or `submitted` | possibly unknown | Submission or terminal evidence could not be verified. | Never resend while the attempt is uncertain. Use inspect and resume to reconcile it. A brief whose submission stays unconfirmed must never be sent again. |
+| 124 | `active` | `submitted` | `not_started` | The brief may be in the input box or waiting to start. | Inspect the terminal. Never resend this brief. |
+| 124 | `active` | `submitted` | `running` | The turn was still running at the deadline. | Use wait again. Never resend this brief. |
+| 0 | `active` | `submitted` | `finished` | Wait confirmed a later completion record or a receipt for this attempt. | Read the stored response, verify the work and record a report. |
+| 3 | `active` | `submitted` | `error` or `ended` | The harness reported an error or the turn ended without proof of completion. | Inspect the work before reporting or giving a new instruction. |
+| 3 or — | `failed` | `stopped` or prior delivery | — | Launch failed or the terminal exited. | Inspect the work. Use the verified-exit procedure or retire before replacement. |
+| — | `reported` | — | — | The ledger has a report. | Verify the work and review the exact commit when ready to accept it. |
+| — | `reviewed` | — | — | A manager accepted a commit. | Check that the acceptance is current before using it as a dependency. |
+| — | `stale` | — | — | Git or dependency evidence changed. | Reconcile the repository and dependencies. Keep the saved evidence and use a verified base. |
+| — | `retired` | — | — | The task released its reservation without a report. | Preserve its worktree and use a new task ID for a replacement. |
+
+Start and send check readiness for up to 60 seconds. A harness with no ready record or dialog may still be starting. A pre-typing refusal from cmux can leave delivery `pending`. A submitted brief, a brief that may be in the input box, or a brief with uncertain submission must never be sent again. Running another command in parallel never makes a second send safe.
+
+Trust and permission dialogs require a person in the worker terminal. Koryphos and the manager must never answer them on their own.
+
+## Take over a run
+
+Use the original state home and cmux instance. Run these commands in order.
+
+```sh
+koryphos resume RUN
+koryphos status RUN
+```
+
+Resume checks Git and cmux without launching workers or sending briefs. For each uncertain task, compare the ledger to its terminal, harness and checkout. Check workspace, pane, tab, terminal, worker name and worktree. If the run saved no terminal ID, locate the worker by name and checkout. Keep its reservation until you can account for the worker. Use the state table after reconciliation.
+
+## Replace a worker with uncommitted work
+
+Check the old worker's HEAD, diff and untracked files. Save the last instruction, remaining checks and review status using the [handoff template](../cmd/koryphos/skill/references/handoff.md). Preserve the files and use the same worktree.
+
+```sh
+koryphos worker retire RUN OLD -reason "replace stopped worker"
+koryphos worker start RUN NEW -replaces OLD -tree DIR -brief FILE
+```
+
+Wait for retirement before starting the replacement. For a predecessor in another run in the same repository, pass `-replaces RUN/TASK`. The ledger records the predecessor's HEAD and changed and untracked paths. One writer owns a worktree across all runs in the state directory. Read-only Codex workers and Claude Code workers in plan mode can share a worktree with each other.
+
+## Recover a lost terminal
+
+1. Run resume and check for moved tabs, a changed repository identity or denied cmux access. A missing terminal alone gives no proof of exit.
+2. If the worker has a submitted brief that has yet to start, retirement at the prompt is refused. Close its tab first. Close the tab also when a live worker's submission is unconfirmed. Verify that you have the right tab before closing it.
+3. Try retire. After closing a cmux tab, the harness process can live for several more seconds. If retire says the recorded process is still alive, wait and try retire again.
+4. If there is no recorded terminal or the terminal is gone and the ledger has no process identity, verify the worker stopped yourself. Then record that confirmation with `koryphos worker retire RUN TASK -reason "verified worker stopped" -confirm-stopped`. If you cannot verify that it stopped, keep its reservation and use a separate worktree for any replacement.
+
+Retire also accepts a verified exit, a recorded process that is gone, or a verified idle prompt or startup dialog with a pending brief or a turn that is over. Retire leaves the terminal and process alone. After retiring a live worker, leave its prompt unused.
+
+## Handle a queued question in Codex
+
+Use `koryphos worker inspect RUN TASK` when the task is blocked with kind `question`. Check the worker terminal even if cmux's row still looks busy. Ask a person to answer the question in that terminal. Use `koryphos worker wait RUN TASK` to continue checking the same turn. Keep any follow-up for a new attempt once the worker is idle and the current turn is over.
+
+## Send a follow-up
+
+Confirm that delivery was `submitted`, the previous turn is over and the worker is idle. Check its work and write a new instruction. Use the saved attempt number plus one. For example, after attempt one run this command.
+
+```sh
+koryphos worker send RUN TASK -next 2 -brief FILE
+```
+
+Use send without `-next` only for the original brief when its delivery is still `pending`.
+
+## Read and report a response
+
+```sh
+koryphos worker result RUN TASK
+koryphos worker report RUN TASK
+```
+
+Result reads the stored final response as JSON. Use `-attempt N` to read an earlier attempt. For a finished Codex or Claude Code turn, result waits up to five seconds for the current response to arrive. Responses can be read after closing the terminal. Check the work before using report to save the current response. Use `-file FILE` to save a report you wrote after checking the work.
+
+After terminal closure, a plain report requires a finished turn. After a verified exit, check the work yourself and use `koryphos worker report RUN TASK -file FILE -confirm-stopped` even if the turn did not finish. Use the lost-terminal procedure if the terminal is missing and exit could not be verified.
+
+Codex response capture replaces the worker's `notify` setting and is subject to the operating system's argument size limit. Claude Code runs the receiver alongside its Stop hooks. For OpenCode, use inspect to read the screen. Screen text can be cut. Keep it and the stored responses private.
+
+## Run bounded reviews
+
+Start a reviewer with `koryphos worker start RUN REVIEWER -reviews TASK -brief FILE`. Give it the exact commit, acceptance criteria and in-scope sources of input. Use the [review brief](../cmd/koryphos/skill/references/review-brief.md) for the full review and targeted rounds.
+
+The budget is one full review and up to two targeted reviews per objective. A replacement, new reviewer or new commit carries the same budget. Each reviewer start or follow-up uses a round. A reviewer that fails or retires without reporting frees its latest round. Use `koryphos status RUN` to read `objectives`, including rounds, any override reasons and the accepted commit. If `current` is false, acceptance is out of date. Read `current_error` if Git could not verify it.
+
+The manager decides on each finding before remediation. Give targeted reviewers the original findings, the fix diff, affected behavior, criteria and earlier decisions. If a second finding has the same root cause, change the rule behind both findings. If real blockers remain at the budget, keep the verdict at changes required. Simplify the change, narrow scope or escalate. Record a reason with `-over-budget` on a reviewer start or follow-up for any extra round.
+
+Using the budget never approves work. Verify the report, Git state and full commit SHA before running `koryphos worker review RUN TASK -revision SHA`. Check uncommitted work separately. A moved reviewed branch can invalidate dependent evidence.
+
+### Review in a read-only sandbox
+
+Give the reviewer the manager's gate results for the exact commit. Ask it to inspect the diff and source and return its report as its final message. Tests that write caches and commands that write reports can fail in a read-only sandbox. Reads through external tools that need network access or a cache may ask for permission. Leave all permission dialogs to a person.
+
 ## Profiles and permissions
 
-Use `koryphos init` in a Git checkout to create `.koryphos.toml` without replacing a file. See [example.toml](../example.toml). Run `koryphos profiles list` for names. The user file is `$XDG_CONFIG_HOME/koryphos/config.toml`, normally `~/.config/koryphos/config.toml`. Settings merge by field. In descending priority the sources are worker flags such as `-worker-effort`, invocation flags such as `-effort`, project settings, user settings and defaults. Flags follow positional arguments. Use `-profile engineer` to select a profile. A profile overrides top-level placement and concurrency in the same file.
+Use `koryphos init` in a Git checkout to create `.koryphos.toml`. See [example.toml](../example.toml). Use `koryphos profiles list` for profile names and `koryphos doctor -profile NAME` to check a profile. User settings live in `$XDG_CONFIG_HOME/koryphos/config.toml`, normally `~/.config/koryphos/config.toml`. Settings merge by field. Highest priority first, use worker flags such as `-worker-effort`, invocation flags such as `-effort`, project settings, user settings and defaults. Flags follow positionals. A profile overrides top-level placement and concurrency in the same file.
 
-The default profile starts interactive Codex in a tab. Choose `-placement right` or `-placement down` for a split and `-pane pane_ID` for a specific local pane. Use the full ID returned by the Nightly CLI's `--json pane current show`. Do not assume the focused pane belongs to the manager. Use explicit panes outside cmux. No command requests focus. A run defaults to four slots. Use `run create NAME -limit N` to set the ceiling. A lower profile concurrency can further restrict admission.
+The default profile starts interactive Codex in a tab. Use `-placement right` or `-placement down` for a split and `-pane pane_ID` for a specific local pane. Use the full ID from the cmux Nightly CLI. Use an explicit pane outside cmux. Commands preserve focus. A run defaults to four slots. Use `koryphos run create RUN -limit N` to set the ceiling. Lower profile concurrency can further restrict admission.
 
-In the user file only, map account aliases to absolute Codex home directories under `[accounts]`. Set `account` to the alias in a user profile, or pass `-account`. Shell aliases are unavailable to direct process launch. Use `native_profile` to select a Codex profile. Never enter credentials in profiles, command arguments, briefs or reports. Treat model IDs as public metadata. The preview excludes the account path and brief. Inspect the resolved model and effort before launch. The installed model catalog and subscription determine availability.
+In the user file, map Codex account aliases to absolute Codex home directories under `[accounts]`. Select an alias with the profile's `account` setting or the `-account` flag. Use `native_profile` to select a Codex profile. Keep credentials out of profiles, command arguments, briefs and reports. Check the resolved settings with `-dry-run` before launch. The installed model catalog and subscription determine availability.
 
-No project command strings or arbitrary environment assignments are supported. Review local files, harness settings, selected executable paths and requested skills before launching in unfamiliar repositories. A harness may load its own project settings. Koryphos is not a sandbox. Use `sandbox = "read-only"` for read-only Codex work. The default `workspace-write` uses `--approve-for-me`. Claude uses its own permission modes. Skill and workflow identifiers add instructions to the brief. For native skill syntax put the invocation directly at the start of the brief.
+Review local settings, executable paths and requested skills before launching. The harness enforces its own sandbox. For Codex set `sandbox = "read-only"` for read-only work. The default `workspace-write` uses `--approve-for-me`. Claude Code uses its own permission modes. Put native skill invocations at the start of the brief.
 
-## Architecture and recovery
+Koryphos uses the local cmux Nightly CLI. Secondary harness control requires cmux to recognize the harness and report its identity. If the socket is denied, use an authorized local terminal with automation access. If an account reaches its limit, preserve the work and wait for quota or get permission to switch accounts.
 
-The Go CLI resolves TOML, builds argv and invokes the Nightly CLI directly. There is no daemon. The manager owns the queue, isolated branches, shared-resource leases, worktree setup and review decisions. Use [the runbook](../cmd/koryphos/skill/references/runbook.md) for a dependency example. Use a separate worktree for each concurrent writer. Koryphos checks Git identity and the reviewed parent SHA. The manager verifies the parent changes are present in the child base.
+## Keep the run ledger private
 
-Worktree reservations cover all runs in the state directory. A writer needs the worktree to itself. Codex workers with sandbox `read-only` and Claude workers in `plan` mode can share a worktree with each other. Koryphos uses the configured sandbox to decide access. It cannot detect files written by worker tools outside Git's view.
-
-Use `worker start -replaces TASK` to record a handoff from a task in the current run, or `-replaces RUN/TASK` to name another run in the same repository. The predecessor must have released its slot. The ledger records the predecessor worktree's HEAD and all changed and untracked paths, including both names of a rename.
-
-Use `worker start -reviews TASK` to link a reviewer to a task in the same run. The review budget follows the objective across replacements and runs. It covers one full review and two targeted rounds. Each reviewer start and `worker send -next` uses a round. A reviewer that fails or retires without reporting frees its latest round. Further rounds require `-over-budget REASON`. The manager accepts a revision explicitly with `worker review`.
-
-Each run lives in `$XDG_STATE_HOME/koryphos/ID` or `~/.local/state/koryphos/ID`. Keep this private local directory outside the checkout. The ledger stores the canonical common Git directory, task metadata, resolved settings, brief paths, terminal identity, report and reviewed commit. Writers take a per-run file lock, sync a temporary snapshot and replace `run.json` atomically. A crash can leave private orphan files. Keep them until reconciliation. Do not edit the ledger by hand. Keep the directory of an old run while its objective is open because the review round count reads the ledgers of all runs.
-
-`status` loads a snapshot and shows each objective's current task, review rounds, override reasons and accepted revision. It checks Git and dependencies without updating the ledger. If Git cannot verify whether acceptance is current, the status includes the cause. `resume` checks Git and cmux and never launches or sends. A launch reservation precedes process creation. The terminal must be recorded before submission. A crash between an external operation and its receipt leaves uncertainty. Match workspace, pane, tab, terminal, name, harness and checkout before continuing. A missing terminal cannot prove the work stopped. Check for moved tabs, changed repository identity and socket access. If no identity was saved, locate the worker manually. Use a separate worktree for any replacement while the old reservation still holds its tree, even across runs.
-
-| Exit code | Meaning | Safe next step |
-| --- | --- | --- |
-| 0 | Command completed. For `wait`, the turn is `finished`. | Inspect or verify the result before reporting. |
-| 1 | Command error. | Check the diagnostic and correct the error. |
-| 3 | Worker is `blocked`, `failed` or `uncertain`, or the turn is `error` or `ended`. | Resolve a named dialog manually. Otherwise inspect the worker and verify its work. |
-| 124 | Deadline passed with a pending brief or a submitted turn still `not_started` or `running`. | Run `worker send` for a pending brief. If a submitted turn is `not_started`, check the input box with `worker inspect` and do not resend. Run `worker wait` to keep checking a running turn. |
-
-Exit codes 3 and 124 print the task as JSON. The stderr diagnostic and the ledger blocker give the same reason and next action. Start and send check readiness for up to 60 seconds and return after delivery. Only the pre-typing refusal `agent.waiting_for_input` permits a retry. If cmux reports `send.not_submitted`, the brief may still be in the input box. Inspect the terminal and do not send the brief again. A live harness without a root record or dialog is `starting`. It is `idle` when its prompt accepts input, `working` while it processes, `blocked` at a dialog, and `exited` when its process has ended. `unknown` means the state could not be verified.
-
-A turn is `not_started` at the send baseline or after a typing acknowledgement alone, `running` while it works or asks for input, and `finished` on a later `done` record or a completion receipt for the current attempt. `error` means the harness reported a failure. `ended` means it stopped without verified completion. Inspect before reporting or sending a follow-up. Keep the raw screen text from `worker inspect` private.
-
-Run `worker review` with the full verified SHA. Validate uncommitted work separately. A moved reviewed branch invalidates dependent evidence. Preserve the affected run and re-plan on verified revisions.
-
-If the socket is denied, use an authorized local terminal with automation access. If an account reaches its limit, retain the worktree and brief, capture outstanding work and wait for quota or obtain explicit permission to switch accounts. Koryphos never rotates accounts or dismisses dialogs.
-
-## Compatibility
-
-| Environment | Evidence | Limits |
-| --- | --- | --- |
-| macOS arm64, cmux Nightly 2.0.0, app build 5207851683901 | Local interactive Codex, process waits, splits, tabs, no-focus launch, JSON inspection | No cloud or ordinary socket fallback |
-| Codex CLI 0.180.0 | Live profile with model, medium effort, fast tier and account alias | No provider-side tier guarantee or automatic session restart |
-| Claude Code 2.1.358 | Local help and mock argv for model, effort and permission mode | No live inference, hooks or account switching verified |
-| OpenCode 2.6.4 | Local help and mock directory launch | No live inference or hook verification. Interactive model flag unavailable |
-
-Secondary harness control depends on Nightly recognizing the selected harness and reporting an exact identity. Unsupported settings fail. Never infer successful delivery from launch alone.
-
-## Confirming interrupted work
-
-Run `worker wait RUN TASK` before reporting a long job. After a verified exit or a closed tab, a plain report requires a finished turn. After a verified exit, verify the work manually and use `worker report RUN TASK -file FILE -confirm-stopped` to report any turn. Use `worker retire RUN TASK -reason TEXT` to release the worker without a report.
-
-After an interrupted submission, never replay the brief. If the worker is still alive, close its tab and wait for the process to end before retiring it. Retirement frees the slot and worktree after a verified exit or when the recorded process is gone. At a verified prompt or startup dialog, retirement is also allowed with a pending brief or a submitted turn that is over. If the terminal is missing and there is no recorded process identity, or no terminal was recorded, verify the worker stopped and pass `-confirm-stopped` to `worker retire` to record your confirmation. A worker process may stay alive after its tab closes. Koryphos leaves terminals and processes running and tracks only the recorded process.
-
-`worker result RUN TASK [-attempt N]` reads the stored final response, including after the terminal closes. `worker report RUN TASK` uses the current attempt's response when no `-file` is given. Response files are private and live in the run directory.
-
-The launch replaces the user's Codex `notify` for that worker. A response near 1 MiB cannot pass through Codex's argument list. Claude's Stop receiver runs alongside the user's hooks. OpenCode only exposes the screen through `worker inspect`, and the screen may be cut.
-
-Use Git with `git show-ref --exists` support to distinguish deleted branch refs from inconclusive Git failures. On an inconclusive probe, restore Git and repository access and repeat resume.
+The ledger and briefs live in `$XDG_STATE_HOME/koryphos/RUN` or `~/.local/state/koryphos/RUN`. Keep them outside the checkout. The ledger records the Git repository, worktrees, task state, brief paths, terminal identity, report and reviewed commit. Keep old run directories while their objectives are open so review rounds remain visible. Leave the ledger files to Koryphos. Preserve orphan files after a crash until the run is reconciled.
