@@ -46,8 +46,12 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 	case "send":
 		next := set.Int("next", 0, "next attempt number for a new instruction")
 		file := set.String("brief", "", "brief file")
+		overBudget := set.String("over-budget", "", "reason for an extra review round")
 		if err := parse(set, args); err != nil {
 			return nil, err
+		}
+		if *next == 0 && *overBudget != "" {
+			return nil, errors.New("-over-budget requires -next")
 		}
 		brief, err := readInput("brief", *file)
 		if err != nil {
@@ -63,7 +67,7 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		}
 		brief = prepareBrief(settings, brief)
 		if *next != 0 {
-			task, err = c.followUp(runID, task, *next, brief)
+			task, err = c.followUp(runID, task, *next, brief, *overBudget)
 			if err != nil {
 				return nil, err
 			}
@@ -128,7 +132,7 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 	}
 }
 
-func (c cli) followUp(runID string, task *runs.Task, next int, brief string) (*runs.Task, error) {
+func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget string) (*runs.Task, error) {
 	if task.Attempt+1 != next || (task.State != "active" && task.State != "blocked" && task.State != "uncertain") {
 		return nil, errors.New("expected next attempt on a live task")
 	}
@@ -154,12 +158,12 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief string) (*r
 		}
 		return nil, errors.New("a follow-up requires an idle worker whose previous turn is over")
 	}
-	run, err := runs.Update(runID, func(run *runs.Run) error {
+	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
 		current := run.Tasks[task.ID]
 		if current == nil || !sameSnapshot(current, task) {
 			return errors.New("worker changed while verifying follow-up eligibility")
 		}
-		if err := run.FollowUp(current, brief); err != nil {
+		if err := run.FollowUp(current, brief, overBudget); err != nil {
 			return err
 		}
 		currentRecord.Dispatch, currentRecord.Turn = pending, notStarted
@@ -240,6 +244,8 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	name := set.String("profile", "default", "profile name")
 	after := set.String("after", "", "comma-separated dependencies")
 	replaces := set.String("replaces", "", "predecessor task ID or RUN/TASK")
+	reviews := set.String("reviews", "", "task ID in this run to review")
+	overBudget := set.String("over-budget", "", "reason for an extra review round")
 	pane := set.String("pane", "current", "manager pane")
 	dryRun := set.Bool("dry-run", false, "validate without launching")
 	var invocation, worker profile.Settings
@@ -247,6 +253,9 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	settingsFlags(set, "worker-", &worker)
 	if err := parse(set, args); err != nil {
 		return nil, err
+	}
+	if *reviews == "" && *overBudget != "" {
+		return nil, errors.New("-over-budget requires -reviews")
 	}
 	brief, err := readInput("brief", *file)
 	if err != nil {
@@ -313,12 +322,14 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := refreshGit(runID); err != nil {
-		return nil, err
+	if *reviews == "" {
+		if _, err := refreshGit(runID); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := runs.Reserve(runID, runs.Reservation{
 		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Config: config, Limit: settings.Concurrency,
-		Replaces: *replaces,
+		Replaces: *replaces, Reviews: *reviews, OverBudget: *overBudget,
 	}); err != nil {
 		return nil, err
 	}

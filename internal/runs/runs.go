@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -27,6 +26,9 @@ type Run struct {
 // Task records a worktree reservation, its dispatch state and review evidence.
 type Task struct {
 	ID          string          `json:"id"`
+	Objective   string          `json:"objective"`
+	Reviews     string          `json:"reviews,omitempty"`
+	ExtraRounds []ExtraRound    `json:"extra_rounds,omitempty"`
 	Tree        string          `json:"tree"`
 	Branch      string          `json:"branch"`
 	Start       string          `json:"start"`
@@ -55,23 +57,13 @@ type Reservation struct {
 	Config          json.RawMessage
 	Limit           int
 	Replaces        string
+	Reviews         string
+	OverBudget      string
 }
 
 // Reserve claims a worktree and publishes the task under the state lock.
 func Reserve(runID string, request Reservation) (*Run, error) {
-	dir, err := Dir(runID)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkRunDir(dir); err != nil {
-		return nil, err
-	}
-	lock, err := lockFile(filepath.Join(filepath.Dir(dir), ".reserve.lock"))
-	if err != nil {
-		return nil, err
-	}
-	defer lock.Close()
-	return Update(runID, func(r *Run) error {
+	return UpdateWithStateLock(runID, func(r *Run) error {
 		return r.reserve(request)
 	})
 }
@@ -86,6 +78,24 @@ func (r *Run) reserve(request Reservation) error {
 	}
 	if len(config) > 0 && !json.Valid(config) {
 		return fmt.Errorf("invalid JSON configuration for task %q", id)
+	}
+	replaces, inheritedObjective, handoff, err := r.readHandoff(request.Replaces)
+	if err != nil {
+		return err
+	}
+	objective, err := r.taskObjective(id, request.Reviews, replaces, inheritedObjective)
+	if err != nil {
+		return err
+	}
+	task := &Task{ID: id, Objective: objective, Reviews: request.Reviews, Attempt: 1}
+	if err := r.reserveReviewRound(task, request.OverBudget); err != nil {
+		return err
+	}
+	if task.Reviews != "" {
+		// A refused review must leave the ledger as it was.
+		if err := r.Reconcile(); err != nil {
+			return err
+		}
 	}
 	inFlight := 0
 	for _, task := range r.Tasks {
@@ -117,10 +127,6 @@ func (r *Run) reserve(request Reservation) error {
 		return err
 	}
 	access := configuredAccess(config)
-	replaces, handoff, err := r.readHandoff(request.Replaces)
-	if err != nil {
-		return err
-	}
 	if err := r.checkOwnership(actual.root, access); err != nil {
 		return err
 	}
@@ -132,12 +138,11 @@ func (r *Run) reserve(request Reservation) error {
 		return err
 	}
 	now := time.Now().UTC()
-	r.Tasks[id] = &Task{
-		ID: id, Tree: actual.root, Branch: actual.branch, Start: actual.head,
-		Brief: path, State: "reserved", Deps: slices.Clone(deps), Attempt: 1,
-		Config: slices.Clone(config), Access: access, Replaces: replaces, Handoff: handoff,
-		CreatedAt: now, UpdatedAt: now,
-	}
+	task.Tree, task.Branch, task.Start = actual.root, actual.branch, actual.head
+	task.Brief, task.State, task.Deps = path, "reserved", slices.Clone(deps)
+	task.Config, task.Access, task.Replaces, task.Handoff = slices.Clone(config), access, replaces, handoff
+	task.CreatedAt, task.UpdatedAt = now, now
+	r.Tasks[id] = task
 	return nil
 }
 
@@ -355,12 +360,19 @@ func (e *gitEvidence) checkReview(id string) error {
 	return e.dependencies(task)
 }
 
-func (r *Run) FollowUp(task *Task, brief string) error {
+// FollowUp reserves the next attempt inside UpdateWithStateLock.
+func (r *Run) FollowUp(task *Task, brief, overBudget string) error {
+	if err := r.reserveReviewRound(task, overBudget); err != nil {
+		return err
+	}
 	path, err := writeBrief(r.dir, task.ID, brief)
 	if err != nil {
 		return err
 	}
 	task.Brief = path
 	task.Attempt++
+	if task.Reviews != "" {
+		task.Report = ""
+	}
 	return nil
 }
