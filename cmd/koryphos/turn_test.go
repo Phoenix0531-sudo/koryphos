@@ -445,7 +445,26 @@ func TestFollowUpRejectsRepeatedBrief(t *testing.T) {
 	if after := mustTask(t, "task"); after.Attempt != 1 || !sameSnapshot(after, before) {
 		t.Fatalf("refused follow-up changed the task: %+v", after)
 	}
-	mustInvoke(t, f.terminal, "worker", "send", "run", "task", "-brief", nextBrief(t, f.brief, 2), "-next", "2")
+	next := []string{"worker", "send", "run", "task", "-brief", nextBrief(t, f.brief, 2), "-next", "2"}
+	if err := os.Rename(before.Brief, before.Brief+".lost"); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := invoke(f.terminal, next...); code != 1 || !strings.Contains(stderr, "cannot rule out a repeated brief") || mustTask(t, "task").Attempt != 1 {
+		t.Fatalf("follow-up without the earlier brief = (%d, %q)", code, stderr)
+	}
+	if err := os.Rename(before.Brief+".lost", before.Brief); err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, f.terminal, next...)
+
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		task.Attempts = nil // The ledger of an older version.
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.terminal.inspect = sample{state: "done", seq: "14"}.observe
+	mustInvoke(t, f.terminal, "worker", "send", "run", "task", "-brief", nextBrief(t, f.brief, 3), "-next", "3")
 }
 
 func TestWaitForStoredResponse(t *testing.T) {
