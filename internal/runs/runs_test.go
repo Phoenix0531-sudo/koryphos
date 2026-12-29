@@ -435,7 +435,7 @@ func TestInterruptedUpdateHelper(t *testing.T) {
 	_, err := update(run, func(r *Run) error {
 		task := r.Tasks["stable"]
 		task.State = "active"
-		return r.FollowUp(task, "an unpublished brief")
+		return r.FollowUp(task, "an unpublished brief", "")
 	}, func(from, to string) error {
 		if filepath.Dir(from) != filepath.Dir(to) || from == to || filepath.Base(to) != ledgerName {
 			t.Fatalf("expected same-directory publication from a temporary file, got %q to %q", from, to)
@@ -480,7 +480,7 @@ func TestInterruptedUpdate(t *testing.T) {
 		t.Fatalf("published brief after interruption = %q, %v", brief, err)
 	}
 	recovered := updateRun(t, r.ID, func(r *Run) error {
-		return r.FollowUp(r.Tasks[stable.ID], "a recovered brief")
+		return r.FollowUp(r.Tasks[stable.ID], "a recovered brief", "")
 	}).Tasks[stable.ID]
 	brief, err = os.ReadFile(recovered.Brief)
 	if err != nil || string(brief) != "a recovered brief" || recovered.Attempt != 2 {

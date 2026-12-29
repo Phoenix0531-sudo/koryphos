@@ -34,12 +34,30 @@ func (task *Task) access() string {
 }
 
 func (r *Run) checkOwnership(tree, access string) error {
+	var conflict error
+	err := r.eachRun(func(run *Run) {
+		if !samePath(run.Repo, r.Repo) {
+			return
+		}
+		for _, task := range run.Tasks {
+			if conflict == nil && task.holdsSlot() && (access != readAccess || task.access() != readAccess) &&
+				samePath(tree, task.Tree) {
+				conflict = worktreeHolder(run.ID, task)
+			}
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("check ownership: %w", err)
+	}
+	return conflict
+}
+
+func (r *Run) eachRun(visit func(*Run)) error {
 	app := filepath.Dir(r.dir)
 	entries, err := os.ReadDir(app)
 	if err != nil {
 		return err
 	}
-	var conflict error
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -53,20 +71,12 @@ func (r *Run) checkOwnership(tree, access string) error {
 			}
 			run, err = Load(id)
 			if err != nil {
-				return fmt.Errorf("check ownership for run %q: %w", id, err)
-			}
-			if !samePath(run.Repo, r.Repo) {
-				continue
+				return fmt.Errorf("load run %q: %w", id, err)
 			}
 		}
-		for _, task := range run.Tasks {
-			if conflict == nil && task.holdsSlot() && (access != readAccess || task.access() != readAccess) &&
-				samePath(tree, task.Tree) {
-				conflict = worktreeHolder(run.ID, task)
-			}
-		}
+		visit(run)
 	}
-	return conflict
+	return nil
 }
 
 func worktreeHolder(runID string, task *Task) error {

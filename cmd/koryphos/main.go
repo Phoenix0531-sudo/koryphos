@@ -21,8 +21,8 @@ koryphos skill install DIR
 koryphos run create RUN [-limit N]
 koryphos status RUN
 koryphos resume RUN
-koryphos worker start RUN TASK -brief FILE [-tree DIR -profile NAME -after a,b -replaces [RUN/]TASK -pane current -dry-run]
-koryphos worker send RUN TASK -brief FILE [-next N]
+koryphos worker start RUN TASK -brief FILE [-tree DIR -profile NAME -after a,b -replaces [RUN/]TASK -reviews TASK -over-budget REASON -pane current -dry-run]
+koryphos worker send RUN TASK -brief FILE [-next N [-over-budget REASON]]
 koryphos worker wait RUN TASK [-timeout 30s]
 koryphos worker inspect RUN TASK
 koryphos worker report RUN TASK -file FILE [-confirm-stopped]
@@ -118,7 +118,15 @@ func (c cli) command(args []string) (any, error) {
 			if args[0] == "resume" {
 				return c.resume(args[1])
 			}
-			return runs.Load(args[1])
+			run, err := runs.Load(args[1])
+			if err != nil {
+				return nil, err
+			}
+			objectives, err := run.Objectives()
+			return struct {
+				*runs.Run
+				Objectives []runs.ObjectiveStatus `json:"objectives"`
+			}{run, objectives}, err
 		}
 	case "worker":
 		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {
