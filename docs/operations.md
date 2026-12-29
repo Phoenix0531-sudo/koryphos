@@ -47,7 +47,7 @@ koryphos worker retire RUN OLD -reason "replace stopped worker"
 koryphos worker start RUN NEW -replaces OLD -tree DIR -brief FILE
 ```
 
-Wait for retirement before starting the replacement. A reported task is already released, so start its replacement directly. For a predecessor in another run in the same repository, pass `-replaces RUN/TASK`. The ledger records the predecessor's HEAD and changed and untracked paths. One writer owns a worktree across all runs in the state directory. Read-only Codex workers and Claude Code workers in plan mode can share a worktree with each other.
+Wait for retirement before starting the replacement. A reported task is already released, so start its replacement directly. For a predecessor in another run in the same repository, pass `-replaces RUN/TASK`. The ledger records the predecessor's HEAD and changed and untracked paths. One writer owns a worktree across all runs in the state directory. Read-only Codex workers and Claude Code workers in plan mode can share a worktree with each other. Koryphos decides access from the configured sandbox. It cannot see files that a worker's tools write outside Git's view, such as ignored caches.
 
 ## Recover a lost terminal
 
@@ -56,7 +56,7 @@ Wait for retirement before starting the replacement. A reported task is already 
 3. Try retire. After closing a cmux tab, the harness process can live for several more seconds. If retire says the recorded process is still alive, wait and try retire again.
 4. If there is no recorded terminal or the terminal is gone and the ledger has no process identity, verify the worker stopped yourself. Then record that confirmation with `koryphos worker retire RUN TASK -reason "verified worker stopped" -confirm-stopped`. If you cannot verify that it stopped, keep its reservation and use a separate worktree for any replacement.
 
-Retire also accepts a verified exit, a recorded process that is gone, or a verified idle prompt or startup dialog with a pending brief or a turn that is over. Retire leaves the terminal and process alone. After retiring a live worker, leave its prompt unused.
+Retire also accepts a verified exit, a recorded process that is gone, or a verified idle prompt or startup dialog with a pending brief or a turn that is over. Retire leaves the terminal and process alone. Koryphos tracks only the harness process. A command that the worker started in the background can outlive it and keep writing, so check for such processes before a new writer uses the worktree. After retiring a live worker, leave its prompt unused.
 
 ## Handle a queued question in Codex
 

@@ -35,7 +35,7 @@ Use the original state home and cmux instance. For each uncertain task, verify t
 
 For a lost terminal, check whether the recorded process is still alive. If a brief was submitted but has yet to start, retire refuses at the prompt. Check that the worker is not working, close the tab and wait for the process to exit. The first retire can fail because the process lives for several more seconds after tab closure. If the terminal is gone and process identity is absent, independently verify the worker stopped before using `-confirm-stopped` with retire.
 
-Inspect HEAD, the diff and untracked files before replacing a worker. Use the [handoff template](handoff.md). Retire the old task, then start a new one with `-replaces` in the same worktree. Skip retirement for a reported task. Keep `-reviews` when you replace a reviewer. Use the new task ID in all later commands.
+Inspect HEAD, the diff and untracked files before replacing a worker. Koryphos tracks only the harness process, so also check that no background command of the old worker still writes to the worktree. Use the [handoff template](handoff.md). Retire the old task, then start a new one with `-replaces` in the same worktree. Skip retirement for a reported task. Keep `-reviews` when you replace a reviewer. Use the new task ID in all later commands.
 
 ```sh
 koryphos worker retire parser-run parser -reason "replace stopped worker"
