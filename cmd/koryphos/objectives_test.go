@@ -134,6 +134,44 @@ func TestStatusObjectiveGitEvidence(t *testing.T) {
 	}
 }
 
+func TestStatusWithDamagedOtherRun(t *testing.T) {
+	f := fixture(t, 4)
+	f.terminal.start = blockedTestWorker
+	mustInvoke(t, f.terminal, "worker", "start", "run", "implementation", "-brief", f.brief)
+	mustInvoke(t, f.terminal, "run", "create", "damaged")
+	damaged, err := runs.Dir("damaged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(damaged, "run.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := runs.Dir("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "run.json")
+	before := readTestFile(t, path)
+	code, stdout, stderr := invoke(f.terminal, "status", "run")
+	var status struct {
+		runs.Run
+		Objectives      json.RawMessage `json:"objectives"`
+		ObjectivesError string          `json:"objectives_error"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &status); code != 0 || stderr != "" || err != nil ||
+		status.ID != "run" || status.Tasks["implementation"] == nil || status.Objectives != nil ||
+		!strings.Contains(status.ObjectivesError, `load run "damaged"`) {
+		t.Fatalf("status = (%d, %s, %q), decode error %v", code, stdout, stderr, err)
+	}
+	code, stdout, stderr = invoke(f.terminal, "worker", "start", "run", "reviewer", "-brief", f.brief, "-reviews", "implementation")
+	if code != 1 || stdout != "" || !strings.Contains(stderr, `load run "damaged"`) {
+		t.Fatalf("reviewer start = (%d, %s, %q)", code, stdout, stderr)
+	}
+	if after := readTestFile(t, path); !bytes.Equal(before, after) {
+		t.Fatal("status or the refused review changed run.json")
+	}
+}
+
 func readObjective(t *testing.T, runID string) runs.ObjectiveStatus {
 	t.Helper()
 	code, stdout, stderr := invoke(terminalAPI{}, "status", runID)

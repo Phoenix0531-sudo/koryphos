@@ -123,10 +123,17 @@ func (c cli) command(args []string) (any, error) {
 				return nil, err
 			}
 			objectives, err := run.Objectives()
-			return struct {
+			result := struct {
 				*runs.Run
-				Objectives []runs.ObjectiveStatus `json:"objectives"`
-			}{run, objectives}, err
+				Objectives      *[]runs.ObjectiveStatus `json:"objectives,omitempty"`
+				ObjectivesError string                  `json:"objectives_error,omitempty"`
+			}{Run: run}
+			if err != nil {
+				result.ObjectivesError = err.Error()
+			} else {
+				result.Objectives = &objectives
+			}
+			return result, nil
 		}
 	case "worker":
 		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {
