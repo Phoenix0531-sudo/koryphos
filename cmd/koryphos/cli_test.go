@@ -100,7 +100,7 @@ func TestStartReportReview(t *testing.T) {
 		}
 		return observed, nil
 	}
-	f.terminal.read = func(transport.Terminal) (string, error) { return "MANAGER: DONE", nil }
+	f.terminal.read = func(transport.Terminal, bool) (string, error) { return "MANAGER: DONE", nil }
 	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief,
 		"-model", "invocation-model", "-worker-model", "worker-model", "-skill", "engentic-engineer", "-workflow", "engineer")
 	mustInvoke(t, f.terminal, "worker", "inspect", "run", "task")
