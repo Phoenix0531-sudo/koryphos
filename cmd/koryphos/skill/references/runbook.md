@@ -18,7 +18,7 @@ Choose the profile with `-profile`. Set an explicit `-pane` when running outside
 
 Use `koryphos worker inspect parser-run parser` to check the terminal. Retry a pending brief with send, the original brief file and no attempt flag. If submission is uncertain, reconcile the worker without replaying the brief. If delivery is submitted and the turn is `not_started`, check the terminal. Never resend. For a running turn, wait again. When Codex has a queued question, inspect the terminal and have a person answer it there. Then wait for the same turn.
 
-For a new instruction, check that the previous brief was submitted and the turn is over. When the worker is idle, use the next attempt number.
+For a new instruction, check that the previous brief was submitted and the turn is over. When the worker is idle, use the next attempt number and a text that differs from the earlier briefs.
 
 ```sh
 koryphos worker send parser-run parser -next 2 -brief "$HOME/briefs/fix.md"

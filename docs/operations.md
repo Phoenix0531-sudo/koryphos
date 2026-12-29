@@ -64,7 +64,7 @@ Use `koryphos worker inspect RUN TASK` when the task is blocked with kind `quest
 
 ## Send a follow-up
 
-Confirm that delivery was `submitted`, the previous turn is over and the worker is idle. Check its work and write a new instruction. Use the saved attempt number plus one. For example, after attempt one run this command.
+Confirm that delivery was `submitted`, the previous turn is over and the worker is idle. Check its work and write a new instruction. The text must differ from every earlier brief of the task. To continue after an interruption, say so in the new brief. Use the saved attempt number plus one. For example, after attempt one run this command.
 
 ```sh
 koryphos worker send RUN TASK -next 2 -brief FILE
