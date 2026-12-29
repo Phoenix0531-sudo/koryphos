@@ -137,10 +137,14 @@ func TestStrictConfiguration(t *testing.T) {
 	for _, tt := range []struct {
 		name, input string
 		project     bool
+		want        string
 	}{
-		{name: "unknown", input: "extra = 1"},
-		{name: "case sensitive", input: "Concurrency = 4"},
-		{name: "profile case sensitive", input: "[profiles.default]\nHarness = 'codex'"},
+		{name: "unknown", input: "extra = 'private value'", want: "unknown setting extra. Accepted keys are concurrency, placement, profiles, accounts"},
+		{name: "project unknown", input: "extra = 'private value'", project: true, want: "unknown setting extra. Accepted keys are concurrency, placement, profiles"},
+		{name: "case sensitive", input: "Concurrency = 4", want: "unknown setting Concurrency. Accepted keys are concurrency, placement, profiles, accounts"},
+		{name: "profile unknown", input: "[profiles.default]\nspeeed = 'private value'", want: "unknown setting profiles.default.speeed. Accepted keys are harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency, account, native_profile"},
+		{name: "profile case sensitive", input: "[profiles.default]\nHarness = 'codex'", want: "unknown setting Harness. Accepted keys are harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency, account, native_profile"},
+		{name: "profile name", input: "[profiles.'bad.name']", want: `invalid profile name "bad.name". Use ASCII letters, digits, underscores and hyphens, with no leading hyphen`},
 		{name: "wrong type", input: "concurrency = '4'"},
 		{name: "wrong profile shape", input: "[[profiles.default]]"},
 		{name: "wrong settings shape", input: "[profiles.default.model]"},
@@ -158,7 +162,7 @@ func TestStrictConfiguration(t *testing.T) {
 		{name: "option injection", input: "[profiles.other]\nmodel = '--config'", project: true},
 		{name: "executable", input: "[profiles.other]\nexecutable = '/bin/sh'", project: true},
 		{name: "arbitrary flags", input: "[profiles.other]\nflags = ['-c']", project: true},
-		{name: "secrets", input: "[profiles.other.env]\nTOKEN = 'example'", project: true},
+		{name: "secrets", input: "[profiles.other.env]\nTOKEN = 'private value'", project: true, want: "unknown setting profiles.other.env. Accepted keys are harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency"},
 		{name: "bad skill", input: "[profiles.other]\nskill = '$review'", project: true},
 		{name: "bad workflow", input: "[profiles.other]\nworkflow = '/review'", project: true},
 	} {
@@ -169,8 +173,12 @@ func TestStrictConfiguration(t *testing.T) {
 				path = project
 			}
 			writeFile(t, path, tt.input, 0600)
-			if _, err := List(root); err == nil {
+			_, err := List(root)
+			if err == nil {
 				t.Fatal("List accepted invalid config")
+			}
+			if tt.want != "" && (!strings.HasSuffix(err.Error(), tt.want) || strings.Contains(err.Error(), "private value")) {
+				t.Fatalf("List error = %v; want %q without the unknown value", err, tt.want)
 			}
 			if _, err := Resolve(root, "", Settings{}, Settings{Model: "test"}); err == nil {
 				t.Fatal("Resolve accepted invalid config")
@@ -185,6 +193,47 @@ func TestProjectSandboxCannotWeakenUserProfile(t *testing.T) {
 	writeFile(t, project, "[profiles.default]\nsandbox = 'workspace-write'", 0600)
 	if _, err := Resolve(root, "", Settings{}, Settings{}); err == nil {
 		t.Fatal("expected a downgrade error")
+	}
+}
+
+func TestFileDiagnosticsUseNamedHarness(t *testing.T) {
+	for _, tt := range []struct {
+		name, harness, setting, want string
+		project                      bool
+	}{
+		{"Claude effort", "claude", "effort = 'extreme'", `unsupported Claude effort "extreme". Accepted values are low, medium, high, xhigh, max`, false},
+		{"Claude speed", "claude", "speed = 'turbo'", `speed "turbo" is Codex-only. Omit speed for claude`, true},
+		{"OpenCode speed", "opencode", "speed = ''", `speed "" is Codex-only. Omit speed for opencode`, false},
+		{"Claude account", "claude", "account = 'unknown'", `account "unknown" is Codex-only. Omit account for claude`, false},
+		{"OpenCode account", "opencode", "account = 'unknown'", `account "unknown" is Codex-only. Omit account for opencode`, false},
+		{"Claude project sandbox", "claude", "sandbox = 'extreme'", `unsupported project sandbox "extreme". Accepted values are default, plan`, true},
+		{"OpenCode effort", "opencode", "effort = 'extreme'", `opencode does not support effort "extreme". Omit effort for opencode`, false},
+		{"unspecified harness", "", "effort = 'extreme'", `unsupported effort "extreme". Accepted values are none, minimal, low, medium, high, xhigh, max, ultra`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, user, project := testConfig(t)
+			path := user
+			if tt.project {
+				path = project
+			}
+			input := "[profiles.review]\n" + tt.setting + "\n"
+			if tt.harness != "" {
+				input += "harness = '" + tt.harness + "'\n"
+			}
+			writeFile(t, path, input, 0600)
+			if _, err := Resolve(root, "review", Settings{Harness: "codex"}, Settings{}); err == nil || !strings.HasSuffix(err.Error(), tt.want) {
+				t.Fatalf("Resolve error = %v; want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestFileHarnessCanBeOverridden(t *testing.T) {
+	root, user, _ := testConfig(t)
+	writeFile(t, user, "[accounts]\nwork = '/codex'\n[profiles.review]\nharness = 'claude'\neffort = 'ultra'\nspeed = 'fast'\naccount = 'work'\n", 0600)
+	got, err := Resolve(root, "review", Settings{Harness: "codex"}, Settings{})
+	if err != nil || got.Harness != "codex" || got.Effort != "ultra" || got.Speed != "fast" || got.Account != "work" {
+		t.Fatalf("Resolve with harness override = %+v, %v", got, err)
 	}
 }
 
@@ -327,7 +376,7 @@ func TestCommandRejectsUnsupportedSettings(t *testing.T) {
 		{Settings{Skill: "bad skill"}, "skill"},
 		{Settings{Workflow: "/work"}, "workflow"},
 		{Settings{Account: "missing"}, "unknown account"},
-		{Settings{Effort: "max"}, "Codex effort"},
+		{Settings{Effort: "custom"}, "effort"},
 		{Settings{Sandbox: "danger-full-access"}, "sandbox"},
 		{Settings{Harness: "claude", Mode: "exec"}, "mode"},
 		{Settings{Harness: "claude", Speed: "fast"}, "speed"},
@@ -347,5 +396,51 @@ func TestUnavailableHarness(t *testing.T) {
 	t.Setenv("PATH", dir)
 	if _, err := Command(Settings{Harness: "claude"}, dir, ""); err == nil {
 		t.Fatal("missing harness accepted")
+	}
+}
+
+func TestNormalTierOverridesFast(t *testing.T) {
+	root, _, _ := testConfig(t)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	codex := filepath.Join(bin, "codex")
+	writeFile(t, codex, "#!/bin/sh\nexit 99\n", 0700)
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	writeFile(t, filepath.Join(home, "config.toml"), "service_tier = 'fast'\n", 0600)
+
+	for _, speed := range []string{"", "normal"} {
+		settings, err := Resolve(root, "default", Settings{Speed: speed}, Settings{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Command(settings, root, "")
+		want := []string{codex, "-C", root, "--approve-for-me"}
+		if speed == "normal" {
+			want = append(want, "-c", "service_tier=default")
+		}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("Command with speed %q = %v, %v; want %v", speed, got, err, want)
+		}
+	}
+}
+
+func TestCodexEffortsAndOldConfig(t *testing.T) {
+	root, user, _ := testConfig(t)
+	for _, effort := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"} {
+		writeFile(t, user, "[profiles.default]\neffort = '"+effort+"'\nspeed = 'fast'\n", 0600)
+		got, err := Resolve(root, "", Settings{}, Settings{})
+		if err != nil || got.Effort != effort || got.Speed != "fast" {
+			t.Errorf("Resolve effort %q = %+v, %v", effort, got, err)
+		}
+	}
+	_, err := Resolve(root, "", Settings{Harness: "claude", Effort: "ultra", Speed: "fast"}, Settings{})
+	if err == nil || !strings.Contains(err.Error(), `speed "fast" is Codex-only`) {
+		t.Errorf("Resolve Codex-only speed = %v", err)
+	}
+	writeFile(t, user, "[profiles.default]\nharness = 'claude'\neffort = 'ultra'\n", 0600)
+	_, err = Resolve(root, "", Settings{}, Settings{})
+	if err == nil || !strings.Contains(err.Error(), `Claude effort "ultra". Accepted values are low, medium, high, xhigh, max`) {
+		t.Errorf("Resolve Claude effort = %v", err)
 	}
 }

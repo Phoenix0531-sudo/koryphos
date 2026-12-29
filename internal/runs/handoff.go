@@ -40,6 +40,9 @@ func (r *Run) readHandoff(ref string) (string, string, *Handoff, error) {
 	if task.holdsSlot() {
 		return "", "", nil, worktreeHolder(runID, task)
 	}
+	if err := r.checkOwnership(task.Tree, readAccess); err != nil {
+		return "", "", nil, err
+	}
 	ref = runID + "/" + taskID
 	handoff, err := snapshotHandoff(task.Tree, r.Repo)
 	if err != nil {

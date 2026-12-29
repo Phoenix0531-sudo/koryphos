@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,7 +16,8 @@ import (
 	"github.com/curedbylethe/koryphos/internal/runs"
 )
 
-const usage = `koryphos help | version | doctor | init
+const usage = `koryphos help | version | init
+koryphos doctor [-profile NAME]
 koryphos profiles list
 koryphos skill install DIR
 koryphos run create RUN [-limit N]
@@ -27,30 +29,49 @@ koryphos worker wait RUN TASK [-timeout 30s]
 koryphos worker inspect RUN TASK
 koryphos worker report RUN TASK -file FILE [-confirm-stopped]
 koryphos worker review RUN TASK -revision SHA
+koryphos worker retire RUN TASK -reason TEXT [-confirm-stopped]
 
 Worker start accepts invocation settings -harness, -model, -effort, -speed,
 -account, -sandbox, -skill, -workflow, -mode, -placement, -native-profile
 and -concurrency. Prefix any of these with -worker- for a worker override.
 Use init to create .koryphos.toml. User profiles live in $XDG_CONFIG_HOME/koryphos/config.toml
 (default ~/.config/koryphos/config.toml). Use -dry-run to inspect launch settings.
-After an unconfirmed send, report -confirm-stopped requires a verified terminal exit.`
+After terminal closure, a plain report requires a finished turn.
+After a verified exit, use worker report -confirm-stopped to report any turn.
+Use worker retire to release a worker without a report.
+Start and send check readiness for up to 60 seconds and return after delivery.
+
+Exit codes
+  0    Command completed. For wait, the turn finished.
+  1    Command error.
+  3    Worker needs attention (blocked, failed, uncertain, or turn error or ended).
+  124  Deadline passed with work still pending.
+Exit 3 or 124 includes the task on stdout and the reason and next step on stderr.`
 
 func main() {
 	os.Exit(execute(os.Args[1:], os.Stdout, os.Stderr, systemTerminal))
 }
 
+// resultError is a failure that still has a result for stdout.
+type resultError struct {
+	error
+	value any
+	code  int
+}
+
 func execute(args []string, stdout, stderr io.Writer, terminal terminalAPI) int {
 	value, err := (cli{terminal: terminal}).command(args)
-	if err == nil {
-		err = json.NewEncoder(stdout).Encode(value)
+	code := 1
+	var result resultError
+	if errors.As(err, &result) {
+		value, code = result.value, result.code
+	}
+	if err == nil || result.value != nil {
+		err = errors.Join(err, json.NewEncoder(stdout).Encode(value))
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		var timeout pendingTimeout
-		if errors.As(err, &timeout) {
-			return 124
-		}
-		return 1
+		return code
 	}
 	return 0
 }
@@ -77,18 +98,43 @@ func (c cli) command(args []string) (any, error) {
 			}{version}, nil
 		}
 	case "doctor":
-		if len(args) == 1 {
-			evidence, err := c.terminal.doctor()
-			available := map[string]bool{}
-			for _, name := range []string{"git", "codex", "claude", "opencode"} {
-				path, lookupErr := exec.LookPath(name)
-				available[name] = lookupErr == nil && filepath.IsAbs(path)
-			}
-			return struct {
-				Transport string          `json:"transport"`
-				Available map[string]bool `json:"available"`
-			}{evidence, available}, err
+		set := flags("doctor")
+		name := set.String("profile", "", "check a worker profile")
+		if err := parse(set, args[1:]); err != nil {
+			return nil, err
 		}
+		evidence, transportErr := c.terminal.doctor()
+		available := map[string]bool{}
+		for _, name := range []string{"git", "codex", "claude", "opencode"} {
+			path, lookupErr := exec.LookPath(name)
+			available[name] = lookupErr == nil && filepath.IsAbs(path)
+		}
+		result := struct {
+			Transport string          `json:"transport"`
+			Available map[string]bool `json:"available"`
+			*profile.CheckResult
+		}{Transport: evidence, Available: available}
+		if set.NFlag() == 0 {
+			return result, transportErr
+		}
+		root, err := gitRoot(".")
+		if err != nil {
+			return nil, err
+		}
+		check, err := profile.CheckProfile(context.Background(), root, *name)
+		if err != nil {
+			return nil, err
+		}
+		result.CheckResult = &check
+		for _, item := range check.Checks {
+			if item.Status == "failed" {
+				return nil, resultError{errors.Join(errors.New("profile check failed"), transportErr), result, 1}
+			}
+		}
+		if transportErr != nil {
+			return nil, resultError{transportErr, result, 1}
+		}
+		return result, nil
 	case "init", "profiles":
 		if (args[0] == "init" && len(args) == 1) ||
 			(args[0] == "profiles" && len(args) == 2 && args[1] == "list") {

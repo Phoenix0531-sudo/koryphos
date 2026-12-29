@@ -13,9 +13,8 @@ import (
 
 	"github.com/curedbylethe/koryphos/internal/profile"
 	"github.com/curedbylethe/koryphos/internal/runs"
+	"github.com/curedbylethe/koryphos/internal/transport"
 )
-
-const sendTimeout = 15 * time.Second
 
 var paneID = regexp.MustCompile(`^pane_[[:alnum:]_-]+$`)
 
@@ -68,28 +67,10 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		}
 		brief = prepareBrief(settings, brief)
 		if *next != 0 {
-			run, err := runs.UpdateWithStateLock(runID, func(r *runs.Run) error {
-				current := r.Tasks[taskID]
-				if current == nil || current.Attempt+1 != *next || current.State != "active" {
-					return errors.New("expected next attempt on an active task")
-				}
-				record, err := recordedTerminal(current)
-				if err != nil {
-					return err
-				}
-				if record.Dispatch != submitted || record.Status != "idle" {
-					return errors.New("verify idle state and previous submission before a follow-up")
-				}
-				if err := r.FollowUp(current, brief, *overBudget); err != nil {
-					return err
-				}
-				record.Dispatch = pending
-				return storeTerminal(current, record)
-			})
+			task, err = c.followUp(runID, task, *next, brief, *overBudget)
 			if err != nil {
 				return nil, err
 			}
-			task = run.Tasks[taskID]
 		}
 		return c.dispatch(runID, task, brief)
 	case "wait":
@@ -108,7 +89,7 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		return c.inspect(runID, taskID)
 	case "report":
 		file := set.String("file", "", "report file")
-		confirmStopped := set.Bool("confirm-stopped", false, "verify worker exit after unconfirmed submission")
+		confirmStopped := set.Bool("confirm-stopped", false, "verify terminal exit before reporting")
 		if err := parse(set, args); err != nil {
 			return nil, err
 		}
@@ -117,6 +98,13 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 			return nil, err
 		}
 		return c.report(runID, taskID, report, *confirmStopped)
+	case "retire":
+		reason := set.String("reason", "", "reason for retiring the worker")
+		confirmStopped := set.Bool("confirm-stopped", false, "confirm the worker stopped when no identity can be verified")
+		if err := parse(set, args); err != nil {
+			return nil, err
+		}
+		return c.retire(runID, taskID, *reason, *confirmStopped)
 	case "review":
 		revision := set.String("revision", "", "reviewed Git revision")
 		if err := parse(set, args); err != nil {
@@ -144,6 +132,51 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 	}
 }
 
+func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget string) (*runs.Task, error) {
+	if task.Attempt+1 != next || (task.State != "active" && task.State != "blocked" && task.State != "uncertain") {
+		return nil, errors.New("expected next attempt on a live task")
+	}
+	record, err := recordedTerminal(task)
+	if err != nil || record.Dispatch != submitted {
+		if task.State == "uncertain" || task.State == "blocked" {
+			return taskResult(task, nil, attentionExit)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("verify the previous submission before a follow-up")
+	}
+	observed, inspectErr := c.observe(record)
+	currentRecord := withObservation(record, observed, inspectErr)
+	if inspectErr != nil || currentRecord.Status != "idle" || !turnOver(currentRecord.Turn) {
+		saved, err := recordObservation(runID, task, record, observed, inspectErr, "")
+		if err != nil {
+			return nil, err
+		}
+		if saved.State == "blocked" || saved.State == "failed" || saved.State == "uncertain" {
+			return taskResult(saved, nil, attentionExit)
+		}
+		return nil, errors.New("a follow-up requires an idle worker whose previous turn is over")
+	}
+	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
+		current := run.Tasks[task.ID]
+		if current == nil || !sameSnapshot(current, task) {
+			return errors.New("worker changed while verifying follow-up eligibility")
+		}
+		if err := run.FollowUp(current, brief, overBudget); err != nil {
+			return err
+		}
+		currentRecord.Dispatch, currentRecord.Turn = pending, notStarted
+		currentRecord.BaselineState, currentRecord.BaselineSequence = "", ""
+		applyObservation(current, &currentRecord, nil)
+		return storeTerminal(current, currentRecord)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return run.Tasks[task.ID], nil
+}
+
 func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Task, error) {
 	previous, err := loadTask(runID, taskID)
 	if err != nil {
@@ -153,53 +186,46 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 	if err != nil {
 		return nil, err
 	}
-	if confirmStopped {
-		if record.Dispatch != sending && (record.Dispatch != stopped || record.Status != "exited") {
-			return nil, errors.New("-confirm-stopped requires an unconfirmed submission or a recorded stop")
+	var inspectErr error
+	if record.Status != "exited" {
+		var observed transport.Terminal
+		observed, inspectErr = c.observe(record)
+		record = withObservation(record, observed, inspectErr)
+	}
+	switch {
+	case confirmStopped:
+		if inspectErr != nil {
+			return nil, inspectErr
 		}
 		if record.Status != "exited" {
-			observed, err := c.terminal.inspect(record.Terminal)
-			if err := verifyTerminal(record.Terminal, observed, err); err != nil {
-				return nil, err
-			}
-			if observed.Status != "exited" {
-				return nil, errors.New("recorded terminal has not exited")
-			}
-			record.Terminal = observed
+			return nil, errors.New("recorded terminal has not exited")
 		}
 		record.Dispatch = stopped
-	} else {
-		switch {
-		case record.Dispatch == sending:
-			return nil, errors.New("brief submission is unconfirmed; verify terminal exit with -confirm-stopped")
-		case record.Status == "exited" && (previous.State == "failed" || previous.State == "reported"):
-			// A saved, verified exit remains valid after the terminal disappears.
-		case record.Dispatch == submitted:
-			observed, err := c.terminal.inspect(record.Terminal)
-			if err := verifyTerminal(record.Terminal, observed, err); err != nil {
-				return nil, err
-			}
-			if observed.Status != "idle" {
-				return nil, fmt.Errorf("cannot report task %q while terminal is %s", taskID, observed.Status)
-			}
-		default:
-			return nil, errors.New("report requires verified failure or an idle terminal with a submitted brief")
+	case record.Status == "exited" || errors.Is(inspectErr, transport.ErrTerminalMissing):
+		if record.Turn != finished {
+			return nil, errors.New("terminal closed without a finished turn. Use worker retire, or after a verified exit check the work and report with -confirm-stopped")
 		}
+	case inspectErr != nil:
+		return nil, inspectErr
+	case record.Dispatch == sending:
+		return nil, errors.New("brief submission is unconfirmed")
+	case record.Dispatch != submitted:
+		return nil, errors.New("report requires a submitted brief")
+	case record.Status != "idle" || !turnOver(record.Turn):
+		return nil, fmt.Errorf("cannot report task %q while terminal is %s and turn is %s", taskID, record.Status, record.Turn)
 	}
 
 	return updateTask(runID, taskID, func(task *runs.Task) error {
 		if !sameSnapshot(task, previous) {
 			return errors.New("worker changed while verifying report eligibility")
 		}
-		if confirmStopped {
-			if err := storeTerminal(task, record); err != nil {
-				return err
-			}
-			if task.State == "stale" {
-				applyObservation(task, record, nil)
-				task.Report = report
-				return nil
-			}
+		if err := storeTerminal(task, record); err != nil {
+			return err
+		}
+		if confirmStopped && task.State == "stale" {
+			applyObservation(task, &record, nil)
+			task.Report = report
+			return nil
 		}
 		switch task.State {
 		case "active", "blocked", "uncertain", "failed", "reported":
@@ -271,9 +297,6 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	}
 	settings, err := profile.Resolve(project, *name, invocation, worker)
 	if err != nil {
-		if *dryRun {
-			return nil, errors.New("dry run could not resolve worker settings")
-		}
 		return nil, err
 	}
 	if settings.Mode == "exec" {
@@ -281,17 +304,14 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	}
 	argv, err := profile.Command(settings, worktree, "")
 	if err != nil {
-		if *dryRun {
-			return nil, errors.New("dry run could not construct worker command")
-		}
 		return nil, err
 	}
 	if *dryRun {
-		settings.Account = ""
 		return struct {
 			DryRun bool `json:"dry_run"`
 			profile.Settings
-		}{true, settings}, nil
+			Inherited []string `json:"inherited"`
+		}{true, settings, settings.Inherited()}, nil
 	}
 	targetPane, err := resolvePane(*pane)
 	if err != nil {
@@ -314,15 +334,12 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		return nil, err
 	}
 	terminal, launchErr := c.terminal.start(workerName(runID, taskID), targetPane, settings.Placement, worktree, settings.Harness, argv)
-	task, err := recordLaunch(runID, taskID, terminal, launchErr)
-	if launchErr != nil {
-		return nil, errors.Join(fmt.Errorf("launch worker: %w", launchErr), err)
-	}
+	task, err := c.recordLaunch(runID, taskID, terminal, launchErr)
 	if err != nil {
 		return nil, err
 	}
-	if task.State == "blocked" || task.State == "failed" {
-		return task, nil
+	if task.State == "blocked" || task.State == "failed" || task.State == "uncertain" {
+		return taskResult(task, nil, attentionExit)
 	}
 	return c.dispatch(runID, task, brief)
 }

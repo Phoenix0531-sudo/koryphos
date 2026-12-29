@@ -203,8 +203,8 @@ func TestReconcileTransitiveStaleness(t *testing.T) {
 		task.Blocker != "retained context" {
 		t.Fatalf("terminal evidence lost: %+v", task)
 	}
-	if _, err := Reserve(r.ID, Reservation{ID: "fourth", Tree: repo, Limit: 1}); err == nil {
-		t.Fatal("a stale active terminal released its slot")
+	if _, err := Reserve(r.ID, Reservation{ID: "fourth", Tree: parent, Limit: 1}); err == nil || !strings.Contains(err.Error(), "concurrency limit of 1") {
+		t.Fatalf("stale active terminal capacity check: %v", err)
 	}
 	r = updateRun(t, r.ID, (*Run).Reconcile)
 	if len(r.Tasks) != 3 || r.Tasks[third.ID].State != "stale" {

@@ -18,15 +18,17 @@ func TestWorkerReviewRounds(t *testing.T) {
 	for _, sizes := range [][]int{{1, 1, 1}, {3}, {2, 1}, {1, 2}} {
 		t.Run(strconv.Itoa(sizes[0])+"-"+strconv.Itoa(len(sizes)), func(t *testing.T) {
 			f := fixture(t, 6)
-			f.terminal = terminalAPI{
-				start: func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
-					return transport.Terminal{ID: name, Status: "idle"}, nil
-				},
-				inspect: echoTerminal,
-				wait:    echoWait,
-				send: func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
-					return terminal, nil
-				},
+			// Each brief is answered at once, so the sequence grows with every send.
+			sends := 0
+			f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+				return transport.Terminal{ID: name, Status: "idle"}, nil
+			}
+			f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+				return sample{state: "done", seq: strconv.Itoa(10 + 2*sends)}.observe(terminal, pending)
+			}
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				sends++
+				return terminal, nil
 			}
 			start := func(task string, options ...string) []string {
 				return append([]string{"worker", "start", "run", task, "-brief", f.brief, "-sandbox", "read-only", "-concurrency", "6"}, options...)
@@ -97,7 +99,7 @@ func TestWorkerReviewRounds(t *testing.T) {
 func TestStatusObjectiveGitEvidence(t *testing.T) {
 	f := fixture(t, 4)
 	f.terminal.start = blockedTestWorker
-	mustInvoke(t, f.terminal, "worker", "start", "run", "implementation", "-brief", f.brief)
+	checkWorkerResult(t, f.terminal, 3, "implementation", "dialog", "worker", "start", "run", "implementation", "-brief", f.brief)
 	if _, err := runs.Update("run", func(r *runs.Run) error {
 		task := r.Tasks["implementation"]
 		task.State, task.Report = "reported", "Ready"
@@ -137,7 +139,7 @@ func TestStatusObjectiveGitEvidence(t *testing.T) {
 func TestStatusWithDamagedOtherRun(t *testing.T) {
 	f := fixture(t, 4)
 	f.terminal.start = blockedTestWorker
-	mustInvoke(t, f.terminal, "worker", "start", "run", "implementation", "-brief", f.brief)
+	checkWorkerResult(t, f.terminal, 3, "implementation", "dialog", "worker", "start", "run", "implementation", "-brief", f.brief)
 	mustInvoke(t, f.terminal, "run", "create", "damaged")
 	damaged, err := runs.Dir("damaged")
 	if err != nil {
