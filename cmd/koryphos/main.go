@@ -10,45 +10,125 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/curedbylethe/koryphos/internal/profile"
 	"github.com/curedbylethe/koryphos/internal/runs"
 )
 
-const usage = `koryphos help | version | init
-koryphos doctor [-profile NAME]
-koryphos profiles list
-koryphos skill install DIR
-koryphos run create RUN [-limit N]
-koryphos status RUN
-koryphos resume RUN
-koryphos worker start RUN TASK -brief FILE [-tree DIR -profile NAME -after a,b -replaces [RUN/]TASK -reviews TASK -over-budget REASON -pane current -dry-run]
-koryphos worker send RUN TASK -brief FILE [-next N [-over-budget REASON]]
-koryphos worker wait RUN TASK [-timeout 30s]
-koryphos worker inspect RUN TASK
-koryphos worker result RUN TASK [-attempt N]
-koryphos worker report RUN TASK [-file FILE] [-confirm-stopped]
-koryphos worker review RUN TASK -revision SHA
-koryphos worker retire RUN TASK -reason TEXT [-confirm-stopped]
-koryphos turn STATE_HOME RUN TASK (internal)
-
-Worker start accepts invocation settings -harness, -model, -effort, -speed,
--account, -sandbox, -skill, -workflow, -mode, -placement, -native-profile
-and -concurrency. Prefix any of these with -worker- for a worker override.
-Use init to create .koryphos.toml. User profiles live in $XDG_CONFIG_HOME/koryphos/config.toml
-(default ~/.config/koryphos/config.toml). Use -dry-run to inspect launch settings.
-After terminal closure, a plain report requires a finished turn.
-After a verified exit, use worker report -confirm-stopped to report any turn.
-Use worker retire to release a worker without a report.
-Start and send check readiness for up to 60 seconds and return after delivery.
-
-Exit codes
+const exitHelp = `Exit codes
   0    Command completed. For wait, the turn finished.
   1    Command error.
   3    Worker needs attention (blocked, failed, uncertain, or turn error or ended).
-  124  Deadline passed with work still pending.
+  124  Deadline passed with a pending brief or a turn still waiting to finish.
 Exit 3 or 124 includes the task on stdout and the reason and next step on stderr.`
+
+type helpTopic struct {
+	name, positionals, description string
+	hasFlags                       bool
+}
+
+var helpTopics = []helpTopic{
+	{"help", "", "Print the command summary as JSON.", false},
+	{"version", "", "Print the installed version.", false},
+	{"init", "", "Create a project configuration file.", false},
+	{"doctor", "", "Check the local terminal connection and optionally a worker profile.", true},
+	{"profiles", "", "Use profiles list to find worker profiles.", false},
+	{"profiles list", "", "List the available worker profiles.", false},
+	{"skill", "", "Use skill install to copy the companion skill.", false},
+	{"skill install", "DIR", "Install the companion skill in a new directory.", false},
+	{"run", "", "Use run create to create a run.", false},
+	{"run create", "RUN", "Create a run in the current Git repository.", true},
+	{"status", "RUN", "Show the saved run and its objectives.", false},
+	{"resume", "RUN", "Check the run against Git and the terminal session.", false},
+	{"worker", "", "Use a worker subcommand to supervise a task.", false},
+	{"worker start", "RUN TASK", "Start a worker and submit its brief when ready.", true},
+	{"worker send", "RUN TASK", "Send a pending brief or start a new attempt on an idle worker.", true},
+	{"worker wait", "RUN TASK", "Wait for a worker turn to finish or need attention.", true},
+	{"worker inspect", "RUN TASK", "Show the worker's terminal state and screen.", false},
+	{"worker result", "RUN TASK", "Read the stored final response for an attempt.", true},
+	{"worker report", "RUN TASK", "Record a report using a file or the stored response.", true},
+	{"worker review", "RUN TASK", "Accept the reported work at a verified Git revision.", true},
+	{"worker retire", "RUN TASK", "Release a worker's slot and worktree reservation.", true},
+	{"turn", "STATE_HOME RUN TASK", "Store a harness response from stdin (internal).", false},
+}
+
+func (topic helpTopic) usageLine() string {
+	line := "koryphos " + topic.name
+	if topic.positionals != "" {
+		line += " " + topic.positionals
+	}
+	if topic.hasFlags {
+		line += " [flags]"
+	}
+	return line
+}
+
+func usage() string {
+	var out strings.Builder
+	fmt.Fprintln(&out, "koryphos COMMAND [arguments]")
+	fmt.Fprintln(&out, "Supervise local coding agents in cmux.")
+	fmt.Fprintln(&out)
+	for _, topic := range helpTopics {
+		fmt.Fprintln(&out, topic.usageLine())
+	}
+	fmt.Fprintln(&out, "\nUse -h or --help after a command to see its flags and defaults.")
+	fmt.Fprintf(&out, "Start and send check readiness for up to %d seconds and return after delivery.\n", readinessTimeout/time.Second)
+	fmt.Fprintln(&out)
+	out.WriteString(exitHelp)
+	return out.String()
+}
+
+// Direct help can omit positionals. Once flag parsing starts, the flag set
+// distinguishes a help request from a flag value that happens to be "-h".
+func directHelp(args []string) (helpTopic, bool) {
+	for _, topic := range helpTopics {
+		prefix := strings.Fields(topic.name)
+		if len(args) <= len(prefix) || strings.Join(args[:len(prefix)], " ") != topic.name {
+			continue
+		}
+		for i, arg := range args[len(prefix):] {
+			if i > len(strings.Fields(topic.positionals)) {
+				break
+			}
+			if arg == "-h" || arg == "--help" {
+				return topic, true
+			}
+			if !positional(arg) {
+				break
+			}
+		}
+	}
+	return helpTopic{}, false
+}
+
+type flagHelp struct{ *flag.FlagSet }
+
+func (flagHelp) Error() string { return flag.ErrHelp.Error() }
+
+func (topic helpTopic) writeHelp(out io.Writer, set *flag.FlagSet) {
+	fmt.Fprintln(out, topic.usageLine())
+	fmt.Fprintln(out, topic.description)
+	if set == nil || !topic.hasFlags {
+		return
+	}
+	fmt.Fprintln(out, "\nFlags")
+	set.VisitAll(func(option *flag.Flag) {
+		name, description := flag.UnquoteUsage(option)
+		if name != "" {
+			name = " " + name
+		}
+		defaultValue := option.DefValue
+		if getter, ok := option.Value.(flag.Getter); ok {
+			if _, ok := getter.Get().(string); ok {
+				defaultValue = strconv.Quote(defaultValue)
+			}
+		}
+		fmt.Fprintf(out, "  -%s%s  %s (default %s)\n", option.Name, name, description, defaultValue)
+	})
+}
 
 func main() {
 	os.Exit(execute(os.Args[1:], os.Stdout, os.Stderr, systemTerminal))
@@ -66,13 +146,50 @@ func execute(args []string, stdout, stderr io.Writer, terminal terminalAPI) int 
 }
 
 func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, terminal terminalAPI) int {
+	c := cli{terminal: terminal}
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Fprintln(stdout, usage())
+		return 0
+	}
+	if topic, ok := directHelp(args); ok {
+		var err error
+		if topic.hasFlags {
+			helpArgs := []string{"-h"}
+			switch topic.name {
+			case "doctor":
+				_, err = c.command([]string{"doctor", "-h"})
+			case "run create":
+				_, err = createRun("", helpArgs)
+			default:
+				_, err = c.worker(strings.TrimPrefix(topic.name, "worker "), "", "", helpArgs)
+			}
+			var help flagHelp
+			if !errors.As(err, &help) {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			topic.writeHelp(stdout, help.FlagSet)
+		} else {
+			topic.writeHelp(stdout, nil)
+		}
+		return 0
+	}
 	if len(args) > 0 && args[0] == "turn" {
 		if err := receiveTurn(args[1:], stdin); err != nil {
 			fmt.Fprintln(stderr, "cannot store turn:", strings.Join(strings.Fields(err.Error()), " "))
 		}
 		return 0
 	}
-	value, err := (cli{terminal: terminal}).command(args)
+	value, err := c.command(args)
+	var help flagHelp
+	if errors.As(err, &help) {
+		for _, topic := range helpTopics {
+			if topic.name == help.Name() {
+				topic.writeHelp(stdout, help.FlagSet)
+				return 0
+			}
+		}
+	}
 	code := 1
 	var result resultError
 	if errors.As(err, &result) {
@@ -97,11 +214,11 @@ func (c cli) command(args []string) (any, error) {
 		return nil, errors.New("missing command, see koryphos help")
 	}
 	switch args[0] {
-	case "help", "-h", "--help":
+	case "help":
 		if len(args) == 1 {
 			return struct {
 				Usage string `json:"usage"`
-			}{usage}, nil
+			}{usage()}, nil
 		}
 	case "version", "--version":
 		if len(args) == 1 {
@@ -111,7 +228,7 @@ func (c cli) command(args []string) (any, error) {
 		}
 	case "doctor":
 		set := flags("doctor")
-		name := set.String("profile", "", "check a worker profile")
+		name := set.String("profile", "", "worker profile to check (empty checks the local connection and available tools)")
 		if err := parse(set, args[1:]); err != nil {
 			return nil, err
 		}
@@ -213,6 +330,9 @@ func flags(name string) *flag.FlagSet {
 
 func parse(set *flag.FlagSet, args []string) error {
 	if err := set.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return flagHelp{set}
+		}
 		return fmt.Errorf("%s: %w", set.Name(), err)
 	}
 	if set.NArg() != 0 {
@@ -265,7 +385,7 @@ func initProject(root string) (pathResult, error) {
 
 func createRun(id string, args []string) (*runs.Run, error) {
 	set := flags("run create")
-	limit := set.Int("limit", 0, "maximum concurrent workers")
+	limit := set.Int("limit", 0, "maximum concurrent workers (when omitted, use the default profile concurrency)")
 	if err := parse(set, args); err != nil {
 		return nil, err
 	}
