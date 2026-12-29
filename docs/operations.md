@@ -93,7 +93,7 @@ Report the implementation first, so that its worktree is free for the reviewer. 
 koryphos worker start RUN REVIEWER -reviews TASK -tree DIR -sandbox read-only -brief FILE
 ```
 
-Without `-tree` the reviewer starts in your present checkout. `-sandbox read-only` is for Codex. Use `-sandbox plan` for Claude Code. To replace a reviewer, add `-replaces OLD` and keep `-reviews TASK`. Further work on a reported task needs a new task with `-replaces TASK`.
+Without `-tree` the reviewer starts in your present checkout. `-sandbox read-only` is for Codex. Use `-sandbox plan` for Claude Code. To replace a reviewer, add `-replaces OLD` and keep `-reviews TASK`. `-reviews` always names a task in the same run. If the implementation also moved to a new run, name its replacement there. Further work on a reported task needs a new task with `-replaces TASK`.
 
 Give the reviewer the exact commit, acceptance criteria and in-scope sources of input. Use the [review brief](../cmd/koryphos/skill/references/review-brief.md) for the full review and targeted rounds.
 
