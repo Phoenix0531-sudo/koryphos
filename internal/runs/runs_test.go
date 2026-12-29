@@ -49,9 +49,13 @@ func updateRun(t *testing.T, id string, change func(*Run) error) *Run {
 
 func reserveTask(t *testing.T, run, task, tree string, deps ...string) *Task {
 	t.Helper()
-	return updateRun(t, run, func(r *Run) error {
-		return r.Reserve(task, tree, "A private brief.\n", deps, json.RawMessage(`{"mode":"custom"}`))
-	}).Tasks[task]
+	r, err := Reserve(run, Reservation{
+		ID: task, Tree: tree, Brief: "A private brief.\n", Deps: deps, Config: json.RawMessage(`{"mode":"custom"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r.Tasks[task]
 }
 
 func reportTask(t *testing.T, run, task string) {
@@ -103,12 +107,18 @@ func TestReserveAndReview(t *testing.T) {
 	if err != nil || string(brief) != "A private brief.\n" {
 		t.Fatalf("brief = %q, %v", brief, err)
 	}
+	for _, request := range []Reservation{
+		{ID: "writer", Tree: tree},
+		{ID: "bad/../task", Tree: tree},
+		{ID: "child", Tree: tree, Deps: []string{"missing"}},
+		{ID: "child", Tree: tree, Deps: []string{"writer"}},
+		{ID: "child", Tree: tree, Config: json.RawMessage("{")},
+	} {
+		if _, err := Reserve(r.ID, request); err == nil {
+			t.Fatal("accepted invalid reservation")
+		}
+	}
 	for _, change := range []func(*Run) error{
-		func(r *Run) error { return r.Reserve("writer", tree, "", nil, nil) },
-		func(r *Run) error { return r.Reserve("bad/../task", tree, "", nil, nil) },
-		func(r *Run) error { return r.Reserve("child", tree, "", []string{"missing"}, nil) },
-		func(r *Run) error { return r.Reserve("child", tree, "", []string{"writer"}, nil) },
-		func(r *Run) error { return r.Reserve("child", tree, "", nil, json.RawMessage("{")) },
 		func(r *Run) error { return r.Review("writer", head) },
 		func(r *Run) error {
 			r.Tasks["writer"].State = "reported"
@@ -117,7 +127,7 @@ func TestReserveAndReview(t *testing.T) {
 		},
 	} {
 		if _, err := Update(r.ID, change); err == nil {
-			t.Fatal("accepted invalid reservation or review")
+			t.Fatal("accepted invalid review")
 		}
 	}
 	reportTask(t, r.ID, "writer")
@@ -135,9 +145,7 @@ func TestReserveAndReview(t *testing.T) {
 	if r.Tasks["writer"].Reviewed != reviewed || r.Tasks["writer"].State != "reviewed" {
 		t.Fatalf("review = %+v", r.Tasks["writer"])
 	}
-	if _, err := Update(r.ID, func(r *Run) error {
-		return r.Reserve("child", tree, "", []string{"writer", "writer"}, nil)
-	}); err == nil {
+	if _, err := Reserve(r.ID, Reservation{ID: "child", Tree: tree, Deps: []string{"writer", "writer"}}); err == nil {
 		t.Fatal("accepted duplicate dependency")
 	}
 	child := reserveTask(t, r.ID, "child", tree, "writer")
@@ -172,10 +180,11 @@ func TestReconcileTransitiveStaleness(t *testing.T) {
 	})
 	testGit(t, parent, "commit", "--allow-empty", "-m", "after review")
 	// Dependent evidence must be verified even before manual reconciliation.
-	if _, err := Update(r.ID, func(r *Run) error {
+	updateRun(t, r.ID, func(r *Run) error {
 		r.Limit++
-		return r.Reserve("fourth", repo, "", []string{second.ID}, nil)
-	}); err == nil {
+		return nil
+	})
+	if _, err := Reserve(r.ID, Reservation{ID: "fourth", Tree: parent, Deps: []string{second.ID}}); err == nil {
 		t.Fatal("accepted dependency with a stale ancestor")
 	}
 	r = updateRun(t, r.ID, (*Run).Reconcile)
@@ -192,9 +201,7 @@ func TestReconcileTransitiveStaleness(t *testing.T) {
 		task.Blocker != "retained context" {
 		t.Fatalf("terminal evidence lost: %+v", task)
 	}
-	if _, err := Update(r.ID, func(r *Run) error {
-		return r.Reserve("fourth", repo, "", nil, nil)
-	}); err == nil {
+	if _, err := Reserve(r.ID, Reservation{ID: "fourth", Tree: repo, Limit: 1}); err == nil {
 		t.Fatal("a stale active terminal released its slot")
 	}
 	r = updateRun(t, r.ID, (*Run).Reconcile)
@@ -239,9 +246,9 @@ func TestReconcileWithInconclusiveGitProbe(t *testing.T) {
 	if task := r.Tasks[task.ID]; task.State != "reserved" || !task.holdsSlot() {
 		t.Fatalf("reconciliation after restoring Git lost the reservation: %+v", task)
 	}
-	if _, err := Update(r.ID, func(r *Run) error {
-		return r.Reserve("second", repo, "", nil, nil)
-	}); err == nil || !strings.Contains(err.Error(), "concurrency limit") {
+	other := filepath.Join(t.TempDir(), "other")
+	testGit(t, repo, "worktree", "add", "-b", "other", other)
+	if _, err := Reserve(r.ID, Reservation{ID: "second", Tree: other}); err == nil || !strings.Contains(err.Error(), "concurrency limit") {
 		t.Fatalf("expected the original reservation to occupy the slot, got %v", err)
 	}
 }
@@ -254,9 +261,7 @@ func TestCheckoutIdentityAndBranch(t *testing.T) {
 	r := testRun(t, repo, 3)
 	t.Setenv("GIT_DIR", filepath.Join(repo, ".git"))
 	t.Setenv("GIT_WORK_TREE", repo)
-	if _, err := Update(r.ID, func(r *Run) error {
-		return r.Reserve("foreign", other, "", nil, nil)
-	}); err == nil {
+	if _, err := Reserve(r.ID, Reservation{ID: "foreign", Tree: other}); err == nil {
 		t.Fatal("accepted a different common Git directory")
 	}
 	linked := filepath.Join(t.TempDir(), "linked")
@@ -287,9 +292,7 @@ func TestCheckoutIdentityAndBranch(t *testing.T) {
 		r.Tasks[third.ID].State = "failed"
 		return nil
 	})
-	if _, err := Update(r.ID, func(r *Run) error {
-		return r.Reserve("detached", linked, "", nil, nil)
-	}); err == nil || !strings.Contains(err.Error(), "symbolic-ref") {
+	if _, err := Reserve(r.ID, Reservation{ID: "detached", Tree: linked}); err == nil || !strings.Contains(err.Error(), "symbolic-ref") {
 		t.Fatalf("expected detached HEAD rejection, got %v", err)
 	}
 }
@@ -343,7 +346,9 @@ func TestReconcileInvalidCheckout(t *testing.T) {
 			worker := reserveTask(t, r.ID, "worker", tree)
 			reviewTask(t, r.ID, worker.ID, worker.Start)
 			child := reserveTask(t, r.ID, "child", repo, worker.ID)
-			other := reserveTask(t, r.ID, "other", repo)
+			otherTree := filepath.Join(t.TempDir(), "other")
+			testGit(t, repo, "worktree", "add", "-b", "other", otherTree)
+			other := reserveTask(t, r.ID, "other", otherTree)
 
 			tc.change(t, repo, tree)
 			updateRun(t, r.ID, (*Run).Reconcile)
@@ -426,8 +431,9 @@ func TestInterruptedUpdateHelper(t *testing.T) {
 		return
 	}
 	_, err := update(run, func(r *Run) error {
-		r.Tasks["stable"].State = "active"
-		return r.Reserve("interrupted", r.Tasks["stable"].Tree, "an unpublished brief", nil, nil)
+		task := r.Tasks["stable"]
+		task.State = "active"
+		return r.FollowUp(task, "an unpublished brief")
 	}, func(from, to string) error {
 		if filepath.Dir(from) != filepath.Dir(to) || from == to || filepath.Base(to) != ledgerName {
 			t.Fatalf("expected same-directory publication from a temporary file, got %q to %q", from, to)
@@ -440,8 +446,8 @@ func TestInterruptedUpdateHelper(t *testing.T) {
 		if err := json.Unmarshal(draft, &pending); err != nil {
 			t.Fatal(err)
 		}
-		if pending.Tasks["interrupted"] == nil {
-			t.Fatal("publisher did not serialize the pending reservation")
+		if task := pending.Tasks["stable"]; task.Attempt != 2 || task.State != "active" {
+			t.Fatal("publisher did not serialize the pending follow-up")
 		}
 		// Exit before rename without unwinding the update or releasing its flock explicitly.
 		os.Exit(71)
@@ -471,9 +477,11 @@ func TestInterruptedUpdate(t *testing.T) {
 	if err != nil || string(brief) != "A private brief.\n" {
 		t.Fatalf("published brief after interruption = %q, %v", brief, err)
 	}
-	recovered := reserveTask(t, r.ID, "interrupted", repo)
+	recovered := updateRun(t, r.ID, func(r *Run) error {
+		return r.FollowUp(r.Tasks[stable.ID], "a recovered brief")
+	}).Tasks[stable.ID]
 	brief, err = os.ReadFile(recovered.Brief)
-	if err != nil || string(brief) != "A private brief.\n" || recovered.Attempt != 1 {
+	if err != nil || string(brief) != "a recovered brief" || recovered.Attempt != 2 {
 		t.Fatalf("recovered brief = %q, %v, attempt %d", brief, err, recovered.Attempt)
 	}
 }

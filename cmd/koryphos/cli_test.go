@@ -277,8 +277,8 @@ func checkConcurrentSend(t *testing.T, timeout bool) {
 
 func TestResumeInterruptedLaunch(t *testing.T) {
 	f := fixture(t, 3)
-	_, err := runs.Update("run", func(run *runs.Run) error {
-		return run.Reserve("crashed", f.repo, "brief", nil, json.RawMessage("{}"))
+	_, err := runs.Reserve("run", runs.Reservation{
+		ID: "crashed", Tree: f.repo, Brief: "brief", Config: json.RawMessage("{}"),
 	})
 	if err != nil {
 		t.Fatal(err)

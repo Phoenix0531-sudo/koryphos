@@ -295,8 +295,8 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if _, err := refreshGit(runID); err != nil {
 		return nil, err
 	}
-	if _, err := runs.Update(runID, func(run *runs.Run) error {
-		return run.ReserveLimited(taskID, worktree, brief, deps, config, settings.Concurrency)
+	if _, err := runs.Reserve(runID, runs.Reservation{
+		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Config: config, Limit: settings.Concurrency,
 	}); err != nil {
 		return nil, err
 	}

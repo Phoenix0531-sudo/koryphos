@@ -302,7 +302,11 @@ func openPrivate(path string, flags int) (*os.File, error) {
 }
 
 func lockRun(dir string) (*os.File, error) {
-	file, err := openPrivate(filepath.Join(dir, "run.lock"), syscall.O_RDWR|syscall.O_CREAT)
+	return lockFile(filepath.Join(dir, "run.lock"))
+}
+
+func lockFile(path string) (*os.File, error) {
+	file, err := openPrivate(path, syscall.O_RDWR|syscall.O_CREAT)
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +317,7 @@ func lockRun(dir string) (*os.File, error) {
 		}
 		if err != nil {
 			file.Close()
-			return nil, fmt.Errorf("lock run %q: %w", dir, err)
+			return nil, fmt.Errorf("lock %q: %w", path, err)
 		}
 		return file, nil
 	}
