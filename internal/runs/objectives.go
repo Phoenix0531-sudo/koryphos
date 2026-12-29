@@ -173,19 +173,18 @@ func (loc taskLocation) checkCurrent(accepted taskLocation) (*bool, string) {
 	if errors.Is(err, errCheckoutProbe) {
 		return nil, err.Error()
 	}
-	current := err == nil && actual.head == accepted.task.Reviewed && accepted.task.State == "reviewed"
+	current := err == nil && actual.head == accepted.task.Reviewed
 	if !current {
 		return &current, ""
 	}
-	for _, source := range []taskLocation{loc, accepted} {
-		if source.run != evidence.run {
-			evidence = newEvidence(source.run)
-		}
-		err := evidence.dependencies(source.task)
-		if errors.Is(err, errCheckoutProbe) {
-			return nil, err.Error()
-		}
-		current = current && err == nil
+	err = evidence.dependencies(loc.task)
+	if err == nil {
+		// The acceptance must also hold for dependent work in its own run.
+		err = newEvidence(accepted.run).reviewed(accepted.task.ID)
 	}
+	if errors.Is(err, errCheckoutProbe) {
+		return nil, err.Error()
+	}
+	current = err == nil
 	return &current, ""
 }
