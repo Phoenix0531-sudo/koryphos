@@ -1,0 +1,34 @@
+# Review brief template
+
+## For every round
+
+- Objective, task ID, worktree, base and exact commit under review
+- Review type, round number and objective budget used
+- Acceptance criteria and behavior that must hold
+- Threat model and named sources of input in scope, such as a caller, file or service
+- Earlier findings, the manager's decisions and their reasons
+- Gate results from the manager for this commit and permitted checks
+- Whether to return a final message or write a report file
+
+A read-only reviewer gets the manager's gate results and returns the report as its final message. Reads through external tools may require network or cache permissions.
+
+## Full review
+
+Check the whole change against the criteria and in-scope inputs. Report the result for each criterion. Identify any missing evidence.
+
+## Targeted review
+
+Provide the original blocking findings, the remediation diff and the affected behavior. Verify those fixes and check for regressions in that behavior. Apply the same criteria and carry earlier decisions forward.
+
+## Findings and decisions
+
+Give each finding a location, observed effect and proposed class. Use these classes.
+
+- **Blocking** means work must change before acceptance. Include a reproduction, a broken contract or a specific failure argument. Name the source that can produce the input.
+- **Follow-up** means valid work for later. Give it a clear next action.
+- **Suggestion** means an optional improvement.
+- **Rejected** means the manager declined the finding. Record the reason.
+- **Already resolved** means existing work addressed it. Point to the evidence.
+- **Outside scope** means the criteria or input sources exclude it. Name the boundary.
+
+The manager decides on each finding before remediation. When a second finding has the same root cause, change the rule behind both findings. The objective gets one full review and up to two targeted reviews. A used budget never approves work. Keep unresolved blockers at changes required. Simplify, narrow scope or escalate, and record a reason for any extra round.

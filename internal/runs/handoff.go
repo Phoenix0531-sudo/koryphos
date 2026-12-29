@@ -11,7 +11,7 @@ type Handoff struct {
 	Paths []string `json:"paths"`
 }
 
-func (r *Run) readHandoff(ref string) (string, string, *Handoff, error) {
+func (r *Run) readHandoff(ref, reviews string) (string, string, *Handoff, error) {
 	if ref == "" {
 		return "", "", nil, nil
 	}
@@ -39,6 +39,9 @@ func (r *Run) readHandoff(ref string) (string, string, *Handoff, error) {
 	}
 	if task.holdsSlot() {
 		return "", "", nil, worktreeHolder(runID, task)
+	}
+	if task.Reviews != "" && reviews == "" {
+		return "", "", nil, fmt.Errorf("task %q is a reviewer. Name the task under review with -reviews, so that the replacement keeps the review rounds", taskID)
 	}
 	if err := r.checkOwnership(task.Tree, readAccess); err != nil {
 		return "", "", nil, err
