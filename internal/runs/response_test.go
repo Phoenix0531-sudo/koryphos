@@ -84,13 +84,21 @@ func TestResponseLockTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer held.Close()
 	lock, err := lockRunFor(run.dir, time.Nanosecond)
 	if lock != nil {
 		lock.Close()
 	}
 	if err == nil || err.Error() != "timed out waiting for run lock" {
 		t.Fatalf("lock error = %v", err)
+	}
+	time.AfterFunc(50*time.Millisecond, func() { held.Close() })
+	// The waiter that gave up must not keep the lock.
+	for range 2 {
+		lock, err := lockRunFor(run.dir, 10*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock.Close()
 	}
 }
 

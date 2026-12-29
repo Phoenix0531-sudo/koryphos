@@ -101,6 +101,8 @@ func missingResponse(task *runs.Task, attempt int) error {
 	record, _ := recordedTerminal(task)
 	if responseHarness(task, record) == "opencode" {
 		message += ". OpenCode has no completion interface"
+	} else if attempt == task.Attempt && expectsResponse(task, record) {
+		message += ". The turn is finished, so the response can still arrive. Try again in a moment"
 	}
 	return errors.New(message)
 }

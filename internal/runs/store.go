@@ -342,34 +342,12 @@ func lockRun(dir string) (*os.File, error) {
 }
 
 func lockFile(path string) (*os.File, error) {
-	return lockFileFor(path, 0)
-}
-
-func lockRunFor(dir string, timeout time.Duration) (*os.File, error) {
-	return lockFileFor(filepath.Join(dir, "run.lock"), timeout)
-}
-
-func lockFileFor(path string, timeout time.Duration) (*os.File, error) {
 	file, err := openPrivate(path, syscall.O_RDWR|syscall.O_CREAT)
 	if err != nil {
 		return nil, err
 	}
-	mode := syscall.LOCK_EX
-	if timeout > 0 {
-		mode |= syscall.LOCK_NB
-	}
-	deadline := time.Now().Add(timeout)
 	for {
-		err := syscall.Flock(int(file.Fd()), mode)
-		if timeout > 0 && (errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR)) {
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				file.Close()
-				return nil, fmt.Errorf("timed out waiting for run lock")
-			}
-			time.Sleep(min(remaining, 25*time.Millisecond))
-			continue
-		}
+		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
@@ -378,5 +356,33 @@ func lockFileFor(path string, timeout time.Duration) (*os.File, error) {
 			return nil, fmt.Errorf("lock %q: %w", path, err)
 		}
 		return file, nil
+	}
+}
+
+// lockRunFor waits in the same queue as every other command. Trying again and
+// again without waiting would lose to them each time.
+func lockRunFor(dir string, timeout time.Duration) (*os.File, error) {
+	type result struct {
+		file *os.File
+		err  error
+	}
+	locked := make(chan result)
+	expired := make(chan struct{})
+	go func() {
+		file, err := lockRun(dir)
+		select {
+		case locked <- result{file, err}:
+		case <-expired:
+			if err == nil {
+				file.Close()
+			}
+		}
+	}()
+	select {
+	case r := <-locked:
+		return r.file, r.err
+	case <-time.After(timeout):
+		close(expired)
+		return nil, errors.New("timed out waiting for run lock")
 	}
 }
