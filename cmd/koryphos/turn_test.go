@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -433,53 +432,20 @@ func TestCodexTitleSession(t *testing.T) {
 	}
 }
 
-func TestCodexRepeatedBriefAttribution(t *testing.T) {
+func TestFollowUpRejectsRepeatedBrief(t *testing.T) {
 	f := submittedFixture(t)
 	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
-	c := cli{terminal: f.terminal}
-	brief := "secret prompt\n"
-	task, err := c.followUp("run", mustTask(t, "task"), 2, brief, "")
-	if err != nil {
-		t.Fatal(err)
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, nil
 	}
-	if _, err := c.dispatch("run", task, brief); err != nil {
-		t.Fatal(err)
+	before := mustTask(t, "task")
+	if code, _, stderr := invoke(f.terminal, "worker", "send", "run", "task", "-brief", f.brief, "-next", "2"); code != 1 || !strings.Contains(stderr, "identical to the brief of attempt 1") {
+		t.Fatalf("repeated brief = (%d, %q)", code, stderr)
 	}
-	deliverTurn(t, codexPayload(t, "session", "late", "first response", "secret prompt"))
-	assertMissingResult(t, "attempt 2")
-	assertStoredTurn(t, notStarted)
-	if got := readResult(t, "-attempt", "1"); got.Turn != "late" {
-		t.Fatalf("first response = %+v", got)
+	if after := mustTask(t, "task"); after.Attempt != 1 || !sameSnapshot(after, before) {
+		t.Fatalf("refused follow-up changed the task: %+v", after)
 	}
-	deliverTurn(t, codexPayload(t, "session", "new", "second response", "secret prompt", "user-typed message", " secret prompt "))
-	if got := readResult(t); got.Attempt != 2 || got.Turn != "new" {
-		t.Fatalf("second response = %+v", got)
-	}
-}
-
-func TestCodexCompactedBriefAttribution(t *testing.T) {
-	f := submittedFixture(t)
-	c := cli{terminal: f.terminal}
-	for attempt := 2; attempt <= 3; attempt++ {
-		f.terminal.inspect = sample{state: "done", seq: strconv.Itoa(10 + attempt)}.observe
-		c.terminal = f.terminal
-		task, err := c.followUp("run", mustTask(t, "task"), attempt, "second brief", "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := c.dispatch("run", task, "second brief"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	deliverTurn(t, codexPayload(t, "session", "late", "late response", "second brief"))
-	assertMissingResult(t, "attempt 3")
-	if got := readResult(t, "-attempt", "2"); got.Turn != "late" {
-		t.Fatalf("late result = %+v", got)
-	}
-	deliverTurn(t, codexPayload(t, "session", "compacted", "response", "second brief"))
-	if got := readResult(t); got.Attempt != 3 || got.Turn != "compacted" {
-		t.Fatalf("compacted result = %+v", got)
-	}
+	mustInvoke(t, f.terminal, "worker", "send", "run", "task", "-brief", nextBrief(t, f.brief, 2), "-next", "2")
 }
 
 func TestWaitForStoredResponse(t *testing.T) {
@@ -707,19 +673,15 @@ func TestMatchCodexBriefs(t *testing.T) {
 		input   []string
 		want    int
 		wantErr bool
-		stored  []int // attempts that already have their answer
 	}{
-		{"reused brief after compaction", []string{"A", "B", "A", "C"}, []string{"A", "C"}, 4, false, nil},
-		{"late answer to a brief before its reuse", []string{"A", "B", "A"}, []string{"A", "B"}, 2, false, nil},
-		{"reused brief", []string{"A", "B", "A"}, []string{"A", "B", "typed", "A"}, 3, false, nil},
-		{"lost older brief", []string{"", "B"}, []string{"A", "B"}, 2, false, nil},
-		{"lost current brief", []string{"A", ""}, []string{"A", "B"}, 0, true, nil},
-		{"only lost briefs", []string{""}, []string{"A"}, 0, true, nil},
-		{"other session", []string{"A"}, []string{"make a title for A"}, 0, false, nil},
-		{"late answer before a compacted reuse", []string{"A", "B", "C", "B"}, []string{"B", "C"}, 3, false, []int{1, 2}},
-		{"late answer to a compacted repetition", []string{"A", "B", "B"}, []string{"B"}, 2, false, []int{1}},
-		{"answer to a compacted repetition", []string{"A", "B", "B"}, []string{"B"}, 3, false, []int{1, 2}},
-		{"no input", []string{"A"}, nil, 0, false, nil},
+		{"complete history", []string{"A", "B"}, []string{"A", "typed", " B "}, 2, false},
+		{"late answer", []string{"A", "B"}, []string{"A"}, 1, false},
+		{"compacted history", []string{"A", "B", "C"}, []string{"summary", "C"}, 3, false},
+		{"late answer in a compacted history", []string{"A", "B", "C"}, []string{"summary", "B"}, 2, false},
+		{"lost older brief", []string{"", "B"}, []string{"A", "B"}, 2, false},
+		{"lost current brief", []string{"A", ""}, []string{"A", "B"}, 0, true},
+		{"other session", []string{"A"}, []string{"make a title for A"}, 0, false},
+		{"no input", []string{"A"}, nil, 0, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -731,11 +693,7 @@ func TestMatchCodexBriefs(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				record := runs.AttemptRecord{Brief: path}
-				if slices.Contains(test.stored, i+1) {
-					record.Response = &runs.Response{}
-				}
-				task.SaveAttempt(i+1, record)
+				task.SaveAttempt(i+1, runs.AttemptRecord{Brief: path})
 				task.Brief = path
 			}
 			got, err := matchCodexBriefs(task, task.Attempt, test.input)
