@@ -221,7 +221,13 @@ func recordSubmission(runID string, claimed *runs.Task, record terminalRecord) (
 		if err != nil {
 			return err
 		}
-		if task.State == "retired" || current.Dispatch != sending || task.Attempt != claimed.Attempt || !sameTerminal(record.Terminal, current.Terminal) {
+		if task.State == "retired" || task.Attempt != claimed.Attempt || !sameTerminal(record.Terminal, current.Terminal) {
+			return errors.New("worker dispatch record changed during submission")
+		}
+		if current.Dispatch == submitted && record.Dispatch != pending {
+			return nil // The answer arrived first and recorded the delivery.
+		}
+		if current.Dispatch != sending {
 			return errors.New("worker dispatch record changed during submission")
 		}
 		// An observation made while send was in flight may already include the turn.
@@ -229,12 +235,7 @@ func recordSubmission(runID string, claimed *runs.Task, record terminalRecord) (
 		if record.Dispatch == sending && record.Status != "exited" {
 			record.Status = "unknown"
 		}
-		hasResponse := task.Attempts[task.Attempt].Response != nil
-		if current.Turn == finished && (record.Dispatch == submitted || record.Dispatch == sending && hasResponse) {
-			record.Dispatch, record.Turn = submitted, finished
-		} else {
-			observeTurn(&record, current, hasResponse)
-		}
+		observeTurn(&record, current, false)
 		applyObservation(task, &record, nil)
 		return storeTerminal(task, record)
 	})
@@ -279,9 +280,6 @@ func turnOver(turn string) bool {
 
 // observeTurn is where evidence of completion is evaluated for the current attempt.
 func observeTurn(record *terminalRecord, previous terminalRecord, hasResponse bool) {
-	if previous.Turn == finished && hasResponse && record.Dispatch == sending {
-		record.Dispatch = submitted // Only a delivered brief gets an answer.
-	}
 	if previous.Turn == finished && hasResponse && record.State == "idle" && record.Status == "idle" {
 		record.Turn = finished
 		return

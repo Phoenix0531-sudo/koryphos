@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -622,6 +623,40 @@ func TestResumeKeepsAnswerToInterruptedDispatch(t *testing.T) {
 	}
 }
 
+func TestLateAnswerAfterRecordedExit(t *testing.T) {
+	f := submittedFixture(t)
+	setDispatch(t, sending)
+	f.terminal.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+		terminal.Status = "exited"
+		return terminal, nil
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	deliverTurn(t, codexPayload(t, "session", "late", "late response", "secret prompt"))
+	mustInvoke(t, f.terminal, "resume", "run")
+	if task := mustTask(t, "task"); task.State != "failed" || !strings.Contains(task.Blocker, "after the turn finished") {
+		t.Fatalf("exit after an answer = %+v", task)
+	}
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+}
+
+func TestAnswerAndResumeDuringSubmission(t *testing.T) {
+	f := fixture(t, 1)
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = sample{state: "idle", seq: "10"}.observe
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		deliverTurn(t, codexPayload(t, "session", "one", "fast response", "secret prompt"))
+		resumed := f.terminal
+		resumed.inspect = sample{state: "done", seq: "12"}.observe
+		mustInvoke(t, resumed, "resume", "run")
+		return terminal, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
+	record, err := recordedTerminal(mustTask(t, "task"))
+	if task := mustTask(t, "task"); err != nil || task.State != "active" || record.Turn != finished || record.Sequence != "12" {
+		t.Fatalf("submission = %+v, %+v, %v", task, record, err)
+	}
+}
+
 func TestLateAnswerAfterConfirmedExit(t *testing.T) {
 	for dispatch, stored := range map[string]bool{submitted: true, pending: false} {
 		t.Run(dispatch, func(t *testing.T) {
@@ -672,15 +707,19 @@ func TestMatchCodexBriefs(t *testing.T) {
 		input   []string
 		want    int
 		wantErr bool
+		stored  []int // attempts that already have their answer
 	}{
-		{"reused brief after compaction", []string{"A", "B", "A", "C"}, []string{"A", "C"}, 4, false},
-		{"late answer to a brief before its reuse", []string{"A", "B", "A"}, []string{"A", "B"}, 2, false},
-		{"reused brief", []string{"A", "B", "A"}, []string{"A", "B", "typed", "A"}, 3, false},
-		{"lost older brief", []string{"", "B"}, []string{"A", "B"}, 2, false},
-		{"lost current brief", []string{"A", ""}, []string{"A", "B"}, 0, true},
-		{"only lost briefs", []string{""}, []string{"A"}, 0, true},
-		{"other session", []string{"A"}, []string{"make a title for A"}, 0, false},
-		{"no input", []string{"A"}, nil, 0, false},
+		{"reused brief after compaction", []string{"A", "B", "A", "C"}, []string{"A", "C"}, 4, false, nil},
+		{"late answer to a brief before its reuse", []string{"A", "B", "A"}, []string{"A", "B"}, 2, false, nil},
+		{"reused brief", []string{"A", "B", "A"}, []string{"A", "B", "typed", "A"}, 3, false, nil},
+		{"lost older brief", []string{"", "B"}, []string{"A", "B"}, 2, false, nil},
+		{"lost current brief", []string{"A", ""}, []string{"A", "B"}, 0, true, nil},
+		{"only lost briefs", []string{""}, []string{"A"}, 0, true, nil},
+		{"other session", []string{"A"}, []string{"make a title for A"}, 0, false, nil},
+		{"late answer before a compacted reuse", []string{"A", "B", "C", "B"}, []string{"B", "C"}, 3, false, []int{1, 2}},
+		{"late answer to a compacted repetition", []string{"A", "B", "B"}, []string{"B"}, 2, false, []int{1}},
+		{"answer to a compacted repetition", []string{"A", "B", "B"}, []string{"B"}, 3, false, []int{1, 2}},
+		{"no input", []string{"A"}, nil, 0, false, nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -692,7 +731,11 @@ func TestMatchCodexBriefs(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				task.SaveAttempt(i+1, runs.AttemptRecord{Brief: path})
+				record := runs.AttemptRecord{Brief: path}
+				if slices.Contains(test.stored, i+1) {
+					record.Response = &runs.Response{}
+				}
+				task.SaveAttempt(i+1, record)
 				task.Brief = path
 			}
 			got, err := matchCodexBriefs(task, task.Attempt, test.input)
