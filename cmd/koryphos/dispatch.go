@@ -246,7 +246,7 @@ func recordSubmission(runID string, claimed *runs.Task, record terminalRecord) (
 		if record.Dispatch == sending && record.Status != "exited" {
 			record.Status = "unknown"
 		}
-		observeTurn(&record, current)
+		evaluateTurn(task, &record, current)
 		applyObservation(task, &record, nil)
 		return storeTerminal(task, record)
 	})
@@ -270,10 +270,11 @@ func sameJSON(a, b json.RawMessage) bool {
 	return json.Compact(&left, a) == nil && json.Compact(&right, b) == nil && bytes.Equal(left.Bytes(), right.Bytes())
 }
 
-func withObservation(record terminalRecord, observed transport.Terminal, err error) terminalRecord {
+func withObservation(task *runs.Task, record terminalRecord, observed transport.Terminal, err error) terminalRecord {
 	switch {
 	case record.Status == "exited":
 		// A later lookup cannot undo an exit verified for this identity.
+		applyTurnResponse(task, &record)
 		return record
 	case err != nil:
 		record.Status = "unknown"
@@ -281,12 +282,26 @@ func withObservation(record terminalRecord, observed transport.Terminal, err err
 	}
 	previous := record
 	record.Terminal = observed
-	observeTurn(&record, previous)
+	evaluateTurn(task, &record, previous)
 	return record
 }
 
 func turnOver(turn string) bool {
 	return turn == finished || turn == turnError || turn == ended
+}
+
+func evaluateTurn(task *runs.Task, record *terminalRecord, previous terminalRecord) {
+	observeTurn(record, previous)
+	applyTurnResponse(task, record)
+}
+
+func applyTurnResponse(task *runs.Task, record *terminalRecord) {
+	response := task.Attempts[task.Attempt].Response
+	busy := record.Status != "exited" && (record.Status == "working" || record.Status == "blocked" ||
+		record.State == "working" || record.State == "blocked")
+	if response != nil && response.Terminal == record.ID && record.Turn != running && !busy {
+		record.Turn = finished
+	}
 }
 
 // observeTurn is where evidence of completion is evaluated for the current attempt.
@@ -364,11 +379,11 @@ func recordObservation(runID string, previous *runs.Task, record terminalRecord,
 	if record.Status == "exited" {
 		observationErr = nil
 	}
-	record = withObservation(record, observed, observationErr)
 	return updateTask(runID, previous.ID, func(task *runs.Task) error {
 		if !sameSnapshot(task, previous) {
 			return errObservationConflict
 		}
+		record = withObservation(task, record, observed, observationErr)
 		applyObservation(task, &record, observationErr)
 		if resultReason != "" {
 			task.Blocker = resultReason
@@ -464,7 +479,14 @@ func (c cli) wait(runID, taskID string, timeout time.Duration) (*runs.Task, erro
 		}
 
 		if inspectErr == nil || failures == 3 || errors.Is(inspectErr, transport.ErrIdentity) {
-			next := withObservation(record, observed, inspectErr)
+			current, err := loadTask(runID, taskID)
+			if err != nil {
+				return nil, err
+			}
+			if !sameSnapshot(current, task) {
+				return nil, errObservationConflict
+			}
+			next := withObservation(current, record, observed, inspectErr)
 			switch {
 			case inspectErr != nil || next.Status == "blocked" || next.Status == "exited" || next.Status == "unknown",
 				next.Dispatch == sending || next.Dispatch == "" || next.Dispatch == stopped,

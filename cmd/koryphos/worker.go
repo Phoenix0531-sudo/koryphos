@@ -7,12 +7,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/curedbylethe/koryphos/internal/profile"
 	"github.com/curedbylethe/koryphos/internal/runs"
+	"github.com/curedbylethe/koryphos/internal/transport"
 )
 
 var paneID = regexp.MustCompile(`^pane_[[:alnum:]_-]+$`)
@@ -82,15 +84,21 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 			return nil, err
 		}
 		return c.inspect(runID, taskID)
+	case "result":
+		return workerResult(runID, taskID, args)
 	case "report":
 		file := set.String("file", "", "report file")
 		confirmStopped := set.Bool("confirm-stopped", false, "verify terminal exit before reporting")
 		if err := parse(set, args); err != nil {
 			return nil, err
 		}
-		report, err := readInput("file", *file)
-		if err != nil {
-			return nil, err
+		var report string
+		if *file != "" {
+			var err error
+			report, err = readInput("file", *file)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return c.report(runID, taskID, report, *confirmStopped)
 	case "review":
@@ -135,7 +143,7 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief string) (*r
 		return nil, errors.New("verify the previous submission before a follow-up")
 	}
 	observed, inspectErr := c.observe(record)
-	currentRecord := withObservation(record, observed, inspectErr)
+	currentRecord := withObservation(task, record, observed, inspectErr)
 	if inspectErr != nil || currentRecord.Status != "idle" || !turnOver(currentRecord.Turn) {
 		saved, err := recordObservation(runID, task, record, observed, inspectErr, "")
 		if err != nil {
@@ -151,9 +159,13 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief string) (*r
 		if current == nil || !sameSnapshot(current, task) {
 			return errors.New("worker changed while verifying follow-up eligibility")
 		}
+		attempt, previousBrief := current.Attempt, current.Brief
 		if err := run.FollowUp(current, brief); err != nil {
 			return err
 		}
+		history := current.Attempts[attempt]
+		history.Brief = previousBrief
+		current.SaveAttempt(attempt, history)
 		currentRecord.Dispatch, currentRecord.Turn = pending, notStarted
 		currentRecord.BaselineState, currentRecord.BaselineSequence = "", ""
 		applyObservation(current, &currentRecord, nil)
@@ -186,7 +198,7 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 			record.Terminal = observed
 		}
 		record.Dispatch = stopped
-		observeTurn(&record, record)
+		evaluateTurn(previous, &record, record)
 	} else {
 		switch {
 		case record.Dispatch == sending:
@@ -198,11 +210,20 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 			}
 		case record.Dispatch == submitted:
 			observed, err := c.observe(record)
-			if err != nil {
+			switch {
+			case err == nil:
+				record = withObservation(previous, record, observed, nil)
+			case errors.Is(err, transport.ErrTerminalMissing):
+				applyTurnResponse(previous, &record)
+				if record.Turn != finished {
+					return nil, err
+				}
+			default:
 				return nil, err
 			}
-			record = withObservation(record, observed, nil)
-			if record.Status != "idle" || !turnOver(record.Turn) {
+			idle := record.Status == "idle" && turnOver(record.Turn)
+			closed := record.Turn == finished && (record.Status == "exited" || errors.Is(err, transport.ErrTerminalMissing))
+			if !idle && !closed {
 				return nil, fmt.Errorf("cannot report task %q while terminal is %s and turn is %s", taskID, record.Status, record.Turn)
 			}
 		default:
@@ -210,9 +231,24 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		}
 	}
 
-	return updateTask(runID, taskID, func(task *runs.Task) error {
-		if !sameSnapshot(task, previous) {
+	run, err := runs.Update(runID, func(run *runs.Run) error {
+		task := run.Tasks[taskID]
+		if task == nil || !sameSnapshot(task, previous) {
 			return errors.New("worker changed while verifying report eligibility")
+		}
+		if report == "" {
+			response := task.Attempts[task.Attempt].Response
+			if response == nil {
+				return missingResponse(task, task.Attempt)
+			}
+			text, err := run.ResponseText(*response)
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(text) == "" {
+				return errors.New("stored response has no report content")
+			}
+			report = text
 		}
 		if err := storeTerminal(task, record); err != nil {
 			return err
@@ -230,6 +266,10 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 			return fmt.Errorf("cannot report task %q in state %s", taskID, task.State)
 		}
 	})
+	if err != nil {
+		return nil, err
+	}
+	return run.Tasks[taskID], nil
 }
 
 func (c cli) start(runID, taskID string, args []string) (any, error) {
@@ -291,7 +331,14 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if settings.Mode == "exec" {
 		return nil, errors.New("exec mode is unavailable in v0.1.0")
 	}
-	argv, err := profile.Command(settings, worktree, "")
+	var receiver []string
+	if !*dryRun && settings.Harness != "opencode" {
+		receiver, err = turnReceiver(runID, taskID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	argv, err := profile.Command(settings, worktree, "", receiver...)
 	if err != nil {
 		return nil, err
 	}
@@ -301,6 +348,15 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 			profile.Settings
 			Inherited []string `json:"inherited"`
 		}{true, settings, settings.Inherited()}, nil
+	}
+	if len(receiver) > 0 {
+		dir, err := runs.Dir(runID)
+		if err != nil {
+			return nil, err
+		}
+		// The cmux server may launch workers with a different environment.
+		stateHome := filepath.Dir(filepath.Dir(dir))
+		argv = append([]string{"/usr/bin/env", "XDG_STATE_HOME=" + stateHome}, argv...)
 	}
 	targetPane, err := resolvePane(*pane)
 	if err != nil {

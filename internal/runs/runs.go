@@ -42,6 +42,8 @@ type Task struct {
 	UpdatedAt   time.Time       `json:"updated_at"`
 	StaleFrom   string          `json:"stale_from,omitempty"`
 	StaleReason string          `json:"stale_reason,omitempty"`
+
+	Attempts map[int]AttemptRecord `json:"attempts,omitempty"`
 }
 
 // Reserve records one attempt and writes its brief as a private file.

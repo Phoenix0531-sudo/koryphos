@@ -27,8 +27,10 @@ koryphos worker start RUN TASK -brief FILE [-tree DIR -profile NAME -after a,b -
 koryphos worker send RUN TASK -brief FILE [-next N]
 koryphos worker wait RUN TASK [-timeout 30s]
 koryphos worker inspect RUN TASK
-koryphos worker report RUN TASK -file FILE [-confirm-stopped]
+koryphos worker result RUN TASK [-attempt N]
+koryphos worker report RUN TASK [-file FILE] [-confirm-stopped]
 koryphos worker review RUN TASK -revision SHA
+koryphos turn RUN TASK (internal)
 
 Worker start accepts invocation settings -harness, -model, -effort, -speed,
 -account, -sandbox, -skill, -workflow, -mode, -placement, -native-profile
@@ -57,6 +59,16 @@ type resultError struct {
 }
 
 func execute(args []string, stdout, stderr io.Writer, terminal terminalAPI) int {
+	return executeWithInput(args, os.Stdin, stdout, stderr, terminal)
+}
+
+func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, terminal terminalAPI) int {
+	if len(args) > 0 && args[0] == "turn" {
+		if err := receiveTurn(args[1:], stdin); err != nil {
+			fmt.Fprintln(stderr, "cannot store turn:", strings.Join(strings.Fields(err.Error()), " "))
+		}
+		return 0
+	}
 	value, err := (cli{terminal: terminal}).command(args)
 	code := 1
 	var result resultError

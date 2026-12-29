@@ -253,6 +253,9 @@ func Inspect(t Terminal, pending bool) (Terminal, error) {
 // ErrIdentity marks an identity failure that polling cannot safely retry.
 var ErrIdentity = errors.New("terminal identity could not be verified")
 
+// ErrTerminalMissing identifies a missing terminal record during lookup.
+var ErrTerminalMissing = errors.New("terminal record is missing")
+
 type programStatus struct {
 	App      string `json:"app"`
 	ID       string `json:"id"`
@@ -426,6 +429,9 @@ func (c cli) readJSON(dst any, args ...string) error {
 		if args[0] == "terminal" && terminalID.MatchString(args[1]) &&
 			(hasErrorCode(out, err, "selector.not_found") || hasErrorCode(out, err, "resource.not_found")) {
 			err = fmt.Errorf("%w: %w", ErrIdentity, err)
+			if args[2] == "show" {
+				err = fmt.Errorf("%w: %w", ErrTerminalMissing, err)
+			}
 		}
 		return fmt.Errorf("cmux %s: %w", strings.Join(args, " "), err)
 	}

@@ -27,7 +27,7 @@ Each run lives in `$XDG_STATE_HOME/koryphos/ID` or `~/.local/state/koryphos/ID`.
 
 Exit codes 3 and 124 print the task as JSON. The stderr diagnostic and the ledger blocker give the same reason and next action. Start and send check readiness for up to 60 seconds and return after delivery. A live harness without a root record or dialog is `starting`. It is `idle` when its prompt accepts input, `working` while it processes, `blocked` at a dialog, and `exited` when its process has ended. `unknown` means the state could not be verified.
 
-A turn is `not_started` at the send baseline or after a typing acknowledgement alone, `running` while it works or asks for input, and `finished` on a later `done` record. `error` means the harness reported a failure. `ended` means it stopped without verified completion. Inspect before reporting or sending a follow-up. Keep the raw screen text from `worker inspect` private.
+A turn is `not_started` at the send baseline or after a typing acknowledgement alone, `running` while it works or asks for input, and `finished` on a later `done` record or a completion receipt for the current attempt. `error` means the harness reported a failure. `ended` means it stopped without verified completion. Inspect before reporting or sending a follow-up. Keep the raw screen text from `worker inspect` private.
 
 Run `worker review` with the full verified SHA. Validate uncommitted work separately. A moved reviewed branch invalidates dependent evidence. Preserve the affected run and re-plan on verified revisions.
 
@@ -47,5 +47,9 @@ Secondary harness control depends on Nightly recognizing the selected harness an
 ## Confirming interrupted work
 
 Run `worker wait RUN TASK` before reporting a long job. A send receipt confirms delivery. Use the turn to check progress. If dispatch remains `sending` after an interrupted command, do not assume an idle prompt proves submission. Preserve the output and resolve the worker manually. For an unconfirmed submission, `worker report RUN TASK -file FILE -confirm-stopped` requires verified terminal exit. If identity cannot be verified, keep the reservation and use a separate run only after human reconciliation.
+
+`worker result RUN TASK [-attempt N]` reads the stored final response, including after the terminal closes. `worker report RUN TASK` uses the current attempt's response when no `-file` is given. Response files are private and live in the run directory.
+
+The launch replaces the user's Codex `notify` for that worker. A response near 1 MiB cannot pass through Codex's argument list. Claude's Stop receiver runs alongside the user's hooks. OpenCode only exposes the screen through `worker inspect`, and the screen may be cut.
 
 Use Git with `git show-ref --exists` support to distinguish deleted branch refs from inconclusive Git failures. On an inconclusive probe, restore Git and repository access and repeat resume.

@@ -328,7 +328,8 @@ func TestInspectMissingSelector(t *testing.T) {
 	useFake(t, fault, show(true, "running", ""), list(listRow("idle")),
 		fakeStep{Exit: 1, Stdout: `{"code":"resource.not_found"}`, Args: []string{"--json", "terminal", id, "status"}})
 	for _, pending := range []bool{true, false} {
-		if got, err := Inspect(worker(), pending); !errors.Is(err, ErrIdentity) || got.Status != "unknown" {
+		got, err := Inspect(worker(), pending)
+		if !errors.Is(err, ErrIdentity) || errors.Is(err, ErrTerminalMissing) != pending || got.Status != "unknown" {
 			t.Fatalf("Inspect = %+v, %v", got, err)
 		}
 	}

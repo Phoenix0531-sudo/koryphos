@@ -106,6 +106,10 @@ func Update(id string, change func(*Run) error) (*Run, error) {
 }
 
 func update(id string, change func(*Run) error, rename func(string, string) error) (*Run, error) {
+	return updateWithLock(id, change, rename, lockRun)
+}
+
+func updateWithLock(id string, change func(*Run) error, rename func(string, string) error, lock func(string) (*os.File, error)) (*Run, error) {
 	if change == nil {
 		return nil, fmt.Errorf("run update requires a callback")
 	}
@@ -116,11 +120,11 @@ func update(id string, change func(*Run) error, rename func(string, string) erro
 	if err := checkRunDir(dir); err != nil {
 		return nil, err
 	}
-	lock, err := lockRun(dir)
+	held, err := lock(dir)
 	if err != nil {
 		return nil, err
 	}
-	defer lock.Close()
+	defer held.Close()
 
 	r, err := readRun(dir, id)
 	if err != nil {
@@ -302,12 +306,30 @@ func openPrivate(path string, flags int) (*os.File, error) {
 }
 
 func lockRun(dir string) (*os.File, error) {
+	return lockRunFor(dir, 0)
+}
+
+func lockRunFor(dir string, timeout time.Duration) (*os.File, error) {
 	file, err := openPrivate(filepath.Join(dir, "run.lock"), syscall.O_RDWR|syscall.O_CREAT)
 	if err != nil {
 		return nil, err
 	}
+	mode := syscall.LOCK_EX
+	if timeout > 0 {
+		mode |= syscall.LOCK_NB
+	}
+	deadline := time.Now().Add(timeout)
 	for {
-		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
+		err := syscall.Flock(int(file.Fd()), mode)
+		if timeout > 0 && (errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR)) {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				file.Close()
+				return nil, fmt.Errorf("timed out waiting for run lock")
+			}
+			time.Sleep(min(remaining, 25*time.Millisecond))
+			continue
+		}
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}

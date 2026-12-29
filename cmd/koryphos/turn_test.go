@@ -1,0 +1,328 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/curedbylethe/koryphos/internal/runs"
+	"github.com/curedbylethe/koryphos/internal/transport"
+)
+
+func codexPayload(t *testing.T, session, turn, text string, input ...string) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"type": "agent-turn-complete", "thread-id": session, "turn-id": turn,
+		"cwd": "/fake", "last-assistant-message": text, "input-messages": input, "session_id": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(payload)
+}
+
+func deliverTurn(t *testing.T, payload string) {
+	t.Helper()
+	if code, out, err := invoke(terminalAPI{}, "turn", "run", "task", payload); code != 0 || out != "" || err != "" {
+		t.Fatalf("receiver = (%d, %q, %q)", code, out, err)
+	}
+}
+
+func readResult(t *testing.T, flags ...string) workerResponse {
+	t.Helper()
+	code, out, stderr := invoke(terminalAPI{}, append([]string{"worker", "result", "run", "task"}, flags...)...)
+	var result workerResponse
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &result) != nil {
+		t.Fatalf("result = (%d, %q, %q)", code, out, stderr)
+	}
+	return result
+}
+
+// Enter the production CLI in a child so argv and stdin cross a process boundary.
+func TestTurnProcess(t *testing.T) {
+	for i, arg := range os.Args {
+		if arg == "--" && os.Getenv("KORYPHOS_TEST_TURN_PROCESS") == "1" {
+			os.Args = append(os.Args[:1], os.Args[i+1:]...)
+			main()
+		}
+	}
+}
+
+func turnProcess(t *testing.T, args ...string) *exec.Cmd {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(executable, append([]string{"-test.run=^TestTurnProcess$", "--"}, args...)...)
+	cmd.Env = append(os.Environ(), "KORYPHOS_TEST_TURN_PROCESS=1")
+	return cmd
+}
+
+func TestTurnCodexCompleteResponse(t *testing.T) {
+	submittedFixture(t)
+	text := strings.Repeat("quotes \"' and \\ and فارسی 🙂\n", 5000)
+	cmd := turnProcess(t, "turn", "run", "task", codexPayload(t, "session", "one", text, "private input"))
+	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
+		t.Fatalf("receiver = %q, %v", out, err)
+	}
+	result := readResult(t)
+	if result.Run != "run" || result.Task != "task" || result.Attempt != 1 || result.Session != "session" ||
+		result.Turn != "one" || result.ReceivedAt.IsZero() || result.Text != text {
+		t.Fatal("result metadata or full text differs")
+	}
+	entry := mustTask(t, "task").Attempts[1].Response
+	file, err := os.Stat(entry.File)
+	dir, _ := runs.Dir("run")
+	if err != nil || file.Mode().Perm() != 0600 || filepath.Dir(entry.File) != dir || entry.Bytes != len(text) {
+		t.Fatalf("response file = %+v, %v", file, err)
+	}
+	deliverTurn(t, codexPayload(t, "session", "two", "another response"))
+	if result := readResult(t); result.Turn != "two" || result.Text != "another response" {
+		t.Fatalf("latest result = %+v", result)
+	}
+	deliverTurn(t, codexPayload(t, "session", "three", ""))
+	if result := readResult(t); result.Turn != "three" || result.Text != "" {
+		t.Fatalf("empty result = %+v", result)
+	}
+}
+
+func TestTurnClaudeStop(t *testing.T) {
+	submittedFixture(t)
+	cmd := turnProcess(t, "turn", "run", "task")
+	cmd.Stdin = strings.NewReader(`{"hook_event_name":"Stop","session_id":"claude-session","cwd":"/fake","last_assistant_message":"hello\nworld","input-messages":42}`)
+	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
+		t.Fatalf("receiver = %q, %v", out, err)
+	}
+	if result := readResult(t); result.Session != "claude-session" || result.Turn != "" || result.Text != "hello\nworld" {
+		t.Fatalf("Claude result = %+v", result)
+	}
+	deliver := turnProcess(t, "turn", "run", "task")
+	deliver.Stdin = strings.NewReader(`{"hook_event_name":"Stop","session_id":"claude-session","prompt_id":"prompt","last_assistant_message":"next"}`)
+	if out, err := deliver.CombinedOutput(); err != nil || len(out) != 0 || readResult(t).Turn != "prompt" {
+		t.Fatalf("Claude prompt receiver = %q, %v", out, err)
+	}
+}
+
+func TestTurnAttemptAttribution(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
+	task := mustTask(t, "task")
+	task, err := (cli{terminal: f.terminal}).followUp("run", task, 2, "second brief")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverTurn(t, codexPayload(t, "session", "late", "first response"))
+	assertMissingResult(t, "attempt 2")
+	if result := readResult(t, "-attempt", "1"); result.Turn != "late" {
+		t.Fatalf("late result = %+v", result)
+	}
+	if _, err := (cli{terminal: f.terminal}).dispatch("run", task, "second brief"); err != nil {
+		t.Fatal(err)
+	}
+	deliverTurn(t, codexPayload(t, "session", "old", "old response", "  secret prompt \n"))
+	assertMissingResult(t, "attempt 2")
+	if result := readResult(t, "-attempt", "1"); result.Turn != "old" {
+		t.Fatalf("old result = %+v", result)
+	}
+	deliverTurn(t, codexPayload(t, "session", "new", "new response", "secret prompt", " second brief "))
+	if result := readResult(t); result.Attempt != 2 || result.Turn != "new" {
+		t.Fatalf("latest matching attempt = %+v", result)
+	}
+}
+
+func TestTurnReceiptDuringSubmission(t *testing.T) {
+	f := fixture(t, 1)
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = sample{state: "idle", seq: "10"}.observe
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		deliverTurn(t, codexPayload(t, "session", "one", "fast response"))
+		return terminal, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
+	record, err := recordedTerminal(mustTask(t, "task"))
+	if err != nil || record.Dispatch != submitted || record.Turn != finished {
+		t.Fatalf("submission lost its completion: %+v, %v", record, err)
+	}
+}
+
+func TestTurnRejectedPayloads(t *testing.T) {
+	submittedFixture(t)
+	payload := codexPayload(t, "session", "first", "kept")
+	deliverTurn(t, payload)
+	for _, test := range []struct {
+		name, run, task, input, diagnostic string
+	}{
+		{"foreign session", "run", "task", codexPayload(t, "foreign", "other", "discarded"), "different session"},
+		{"unknown run", "missing", "task", payload, "missing"},
+		{"unknown task", "run", "missing", payload, "unknown task"},
+		{"malformed JSON", "run", "task", "{", "decode completion payload"},
+		{"other Codex event", "run", "task", `{"type":"other","input-messages":42}`, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			code, stdout, stderr := invoke(terminalAPI{}, "turn", test.run, test.task, test.input)
+			if code != 0 || stdout != "" || (test.diagnostic == "" && stderr != "") ||
+				(test.diagnostic != "" && (!strings.Contains(stderr, test.diagnostic) || strings.Count(stderr, "\n") != 1)) {
+				t.Fatalf("receiver = (%d, %q, %q)", code, stdout, stderr)
+			}
+			if result := readResult(t); result.Turn != "first" || result.Text != "kept" {
+				t.Fatalf("rejected payload changed result: %+v", result)
+			}
+		})
+	}
+	var stdout, stderr bytes.Buffer
+	input := strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":1}`)
+	if code := executeWithInput([]string{"turn", "unknown", "task"}, input, &stdout, &stderr, terminalAPI{}); code != 0 ||
+		stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("other Claude event = (%d, %q, %q)", code, &stdout, &stderr)
+	}
+}
+
+func TestTurnParallelReceivers(t *testing.T) {
+	submittedFixture(t)
+	const count = 8
+	type child struct {
+		cmd *exec.Cmd
+		out bytes.Buffer
+	}
+	children := make([]child, count)
+	for i := range children {
+		child := &children[i]
+		n := strconv.Itoa(i)
+		child.cmd = turnProcess(t, "turn", "run", "task", codexPayload(t, "same-session", n, "response "+n))
+		child.cmd.Stdout, child.cmd.Stderr = &child.out, &child.out
+		if err := child.cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = child.cmd.Process.Kill() })
+	}
+	for i := range children {
+		child := &children[i]
+		if err := child.cmd.Wait(); err != nil || child.out.Len() != 0 {
+			t.Fatalf("receiver %d = %q, %v", i, &child.out, err)
+		}
+	}
+	result := readResult(t)
+	if result.Text != "response "+result.Turn {
+		t.Fatalf("result = %+v", result)
+	}
+	dir, _ := runs.Dir("run")
+	files, err := filepath.Glob(filepath.Join(dir, "*.response"))
+	if err != nil || len(files) != count {
+		t.Fatalf("response files = %v, %v", files, err)
+	}
+}
+
+func assertMissingResult(t *testing.T, detail string) {
+	t.Helper()
+	code, stdout, stderr := invoke(terminalAPI{}, "worker", "result", "run", "task")
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "no stored response") ||
+		!strings.Contains(stderr, "worker inspect shows only the screen") || !strings.Contains(stderr, detail) {
+		t.Fatalf("missing result = (%d, %q, %q)", code, stdout, stderr)
+	}
+}
+
+func TestTurnReceiptAndStoredReport(t *testing.T) {
+	for _, status := range []string{"idle", "closed", "exited"} {
+		t.Run(status, func(t *testing.T) {
+			f := submittedFixture(t)
+			deliverTurn(t, codexPayload(t, "session", "one", "full response\n"))
+			f.terminal.inspect = sample{state: "working", seq: "12"}.observe
+			code, _, stderr := invoke(f.terminal, "worker", "report", "run", "task")
+			if code != 1 || !strings.Contains(stderr, "turn is running") {
+				t.Fatalf("running report = %d, %q", code, stderr)
+			}
+			switch status {
+			case "idle":
+				f.terminal.inspect = sample{state: "idle", seq: "13"}.observe
+				mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+			case "closed":
+				f.terminal.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+					return terminal, transport.ErrTerminalMissing
+				}
+			case "exited":
+				f.terminal.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+					terminal.Status = "exited"
+					return terminal, nil
+				}
+			}
+			if result := readResult(t); result.Text != "full response\n" {
+				t.Fatalf("result = %+v", result)
+			}
+			mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+			task := mustTask(t, "task")
+			record, err := recordedTerminal(task)
+			if err != nil || task.Report != "full response\n" || task.State != "reported" || record.Turn != finished {
+				t.Fatalf("report = %+v, %+v, %v", task, record, err)
+			}
+		})
+	}
+}
+
+func TestTurnMissingResponse(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
+	mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+	assertMissingResult(t, "attempt 1")
+	code, _, stderr := invoke(f.terminal, "worker", "report", "run", "task")
+	if code != 1 || !strings.Contains(stderr, "no stored response") {
+		t.Fatalf("report = %d, %q", code, stderr)
+	}
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		record, err := recordedTerminal(task)
+		if err != nil {
+			return err
+		}
+		record.Harness = "opencode"
+		return storeTerminal(task, record)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertMissingResult(t, "OpenCode has no completion interface")
+}
+
+func TestTurnLaunchStateHome(t *testing.T) {
+	f := fixture(t, 1)
+	for _, harness := range []string{"codex", "claude", "opencode"} {
+		t.Run(harness, func(t *testing.T) {
+			bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
+			if err := os.WriteFile(filepath.Join(bin, harness), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			runID := "run-" + harness
+			mustInvoke(t, f.terminal, "run", "create", runID)
+			f.terminal.start = func(_, _, _, _, _ string, argv []string) (transport.Terminal, error) {
+				want := "XDG_STATE_HOME=" + os.Getenv("XDG_STATE_HOME")
+				if harness == "opencode" {
+					if len(argv) != 2 || argv[0] != filepath.Join(bin, harness) {
+						t.Fatalf("OpenCode argv = %q", argv)
+					}
+				} else if argv[0] != "/usr/bin/env" || argv[1] != want ||
+					!strings.Contains(strings.Join(argv[2:], " "), fmt.Sprintf("run-%s", harness)) {
+					t.Fatalf("%s argv = %q", harness, argv)
+				}
+				return transport.Terminal{ID: "terminal", Status: "blocked"}, nil
+			}
+			args := []string{"worker", "start", runID, "task", "-brief", f.brief, "-harness", harness}
+			dry := f.terminal
+			dry.start = func(_, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+				return transport.Terminal{}, errors.New("dry run launched")
+			}
+			if code, out, stderr := invoke(dry, append(args, "-dry-run")...); code != 0 || stderr != "" ||
+				strings.Contains(out, "XDG_STATE_HOME") || strings.Contains(out, "notify") || strings.Contains(out, "Stop") {
+				t.Fatalf("dry run = (%d, %q, %q)", code, out, stderr)
+			}
+			if code, _, stderr := invoke(f.terminal, args...); code != attentionExit || !strings.Contains(stderr, "dialog") {
+				t.Fatalf("fake launch = %d, %q", code, stderr)
+			}
+		})
+	}
+}

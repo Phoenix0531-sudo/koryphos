@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -138,7 +139,7 @@ func oneOf(value string, allowed ...string) bool {
 
 // Command returns a complete argument vector without a prompt. Claude uses
 // the working directory supplied by the launcher.
-func Command(s Settings, dir, report string) ([]string, error) {
+func Command(s Settings, dir, report string, receiver ...string) ([]string, error) {
 	s = s.withHarnessDefaults()
 	if err := s.validate(); err != nil {
 		return nil, err
@@ -177,18 +178,29 @@ func Command(s Settings, dir, report string) ([]string, error) {
 	}
 	switch s.Harness {
 	case "codex":
-		argv = s.codexArgs(argv, dir, report)
+		argv = s.codexArgs(argv, dir, report, receiver)
 	case "claude":
 		argv = appendOption(argv, "--model", s.Model)
 		argv = appendOption(argv, "--effort", s.Effort)
 		argv = appendOption(argv, "--permission-mode", s.Sandbox)
+		if len(receiver) > 0 {
+			words := make([]string, len(receiver))
+			for i, word := range receiver {
+				words[i] = "'" + strings.ReplaceAll(word, "'", "'\"'\"'") + "'"
+			}
+			command, err := json.Marshal(strings.Join(words, " "))
+			if err != nil {
+				return nil, err
+			}
+			argv = append(argv, "--settings", fmt.Sprintf(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":%s}]}]}}`, command))
+		}
 	case "opencode":
 		argv = append(argv, dir)
 	}
 	return argv, nil
 }
 
-func (s Settings) codexArgs(argv []string, dir, report string) []string {
+func (s Settings) codexArgs(argv []string, dir, report string, receiver []string) []string {
 	if s.Mode == "exec" {
 		argv = append(argv, "exec", "-o", report, "--no-subagents")
 	}
@@ -208,6 +220,11 @@ func (s Settings) codexArgs(argv []string, dir, report string) []string {
 		argv = append(argv, "-c", "service_tier=default")
 	case "fast":
 		argv = append(argv, "-c", "service_tier=fast")
+	}
+	if len(receiver) > 0 {
+		// JSON string escapes are TOML basic string escapes. TOML also requires DEL to be escaped.
+		value, _ := json.Marshal(receiver)
+		argv = append(argv, "-c", "notify="+strings.ReplaceAll(string(value), "\x7f", `\u007f`))
 	}
 	if s.Mode == "exec" {
 		argv = append(argv, "--")
