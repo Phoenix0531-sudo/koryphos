@@ -27,6 +27,7 @@ func TestCodexProfileChecks(t *testing.T) {
 		{"missing catalog command", "chosen", "high", "fast", "", "0", []string{"ok", "ok", "unverified", "unverified", "unverified"}},
 		{"failing catalog command", "chosen", "high", "fast", "fail", "0", []string{"ok", "ok", "unverified", "unverified", "unverified"}},
 		{"signed out", "chosen", "high", "fast", testCodexCatalog, "1", []string{"ok", "failed", "ok", "ok", "ok"}},
+		{"login status error", "chosen", "high", "fast", testCodexCatalog, "2", []string{"ok", "failed", "ok", "ok", "ok"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			root, user, project := testConfig(t)
@@ -54,6 +55,9 @@ esac
 				t.Fatal(err)
 			}
 			assertChecks(t, result, tt.want)
+			if tt.login != "0" && result.Checks[1].Detail != "Codex login status failed" {
+				t.Errorf("login detail = %q; want neutral failure detail", result.Checks[1].Detail)
+			}
 			if result.Settings.Account != "work" || !reflect.DeepEqual(result.Inherited, []string{"native_profile"}) {
 				t.Fatalf("unexpected settings or inheritance: %+v", result)
 			}

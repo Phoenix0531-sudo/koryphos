@@ -92,7 +92,7 @@ func codexLogin(parent context.Context, dir, binary, home string) Check {
 		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() > 0 {
-			return Check{"login", failed, "not signed in"}
+			return Check{"login", failed, "Codex login status failed"}
 		}
 	}
 	return Check{"login", unverified, "could not check Codex login"}
