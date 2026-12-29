@@ -223,7 +223,9 @@ func TestTurnParallelReceivers(t *testing.T) {
 
 func assertMissingResult(t *testing.T, detail string) {
 	t.Helper()
-	code, stdout, stderr := invoke(terminalAPI{}, "worker", "result", "run", "task")
+	var terminal terminalAPI
+	(&fakeClock{}).install(&terminal)
+	code, stdout, stderr := invoke(terminal, "worker", "result", "run", "task")
 	if code != 1 || stdout != "" || !strings.Contains(stderr, "no stored response") ||
 		!strings.Contains(stderr, "worker inspect shows only the screen") || !strings.Contains(stderr, detail) {
 		t.Fatalf("missing result = (%d, %q, %q)", code, stdout, stderr)
@@ -460,5 +462,95 @@ func TestCodexCompactedBriefAttribution(t *testing.T) {
 	deliverTurn(t, codexPayload(t, "session", "compacted", "response", "second brief"))
 	if got := readResult(t); got.Attempt != 3 || got.Turn != "compacted" {
 		t.Fatalf("compacted result = %+v", got)
+	}
+}
+
+func TestWaitForStoredResponse(t *testing.T) {
+	for _, test := range []struct {
+		action, harness string
+		delay           time.Duration
+	}{
+		{"result", "codex", 1600 * time.Millisecond},
+		{"report", "codex", 1600 * time.Millisecond},
+		{"result", "claude", 5 * time.Second},
+		{"report", "claude", 5 * time.Second},
+		{"result", "codex", 0},
+		{"report", "codex", 0},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/%v", test.action, test.harness, test.delay), func(t *testing.T) {
+			f := submittedFixture(t)
+			if _, err := updateTask("run", "task", func(task *runs.Task) error {
+				record, err := recordedTerminal(task)
+				if err != nil {
+					return err
+				}
+				record.Harness = test.harness
+				return storeTerminal(task, record)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			f.terminal.inspect = sample{state: "done", seq: "12"}.observe
+			if test.action == "result" {
+				mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+			}
+			clock := &fakeClock{}
+			clock.install(&f.terminal)
+			start := clock.time
+			didDeliver := false
+			f.terminal.sleep = func(d time.Duration) {
+				clock.time = clock.time.Add(d)
+				if test.delay == 0 || didDeliver || clock.time.Sub(start) < test.delay {
+					return
+				}
+				didDeliver = true
+				if test.harness == "codex" {
+					deliverTurn(t, codexPayload(t, "session", "one", "late response", "secret prompt"))
+					return
+				}
+				var stdout, stderr bytes.Buffer
+				input := strings.NewReader(`{"hook_event_name":"Stop","session_id":"session","last_assistant_message":"late response"}`)
+				if code := executeWithInput([]string{"turn", "run", "task"}, input, &stdout, &stderr, f.terminal); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
+					t.Fatalf("Claude receiver = (%d, %q, %q)", code, &stdout, &stderr)
+				}
+			}
+			code, out, stderr := invoke(f.terminal, "worker", test.action, "run", "task")
+			elapsed := clock.time.Sub(start)
+			if test.delay == 0 {
+				if code != 1 || !strings.Contains(stderr, "no stored response") || elapsed != 5*time.Second {
+					t.Fatalf("timeout after %v = (%d, %q, %q)", elapsed, code, out, stderr)
+				}
+			} else if code != 0 || !strings.Contains(out, "late response") || elapsed < test.delay || elapsed > 5*time.Second {
+				t.Fatalf("response after %v = (%d, %q, %q)", elapsed, code, out, stderr)
+			}
+		})
+	}
+}
+
+func TestReportReloadsStoredTurn(t *testing.T) {
+	f := submittedFixture(t)
+	delivered := false
+	f.terminal.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+		if !delivered {
+			delivered = true
+			deliverTurn(t, codexPayload(t, "session", "one", "late response", "secret prompt"))
+		}
+		return terminal, transport.ErrTerminalMissing
+	}
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+	if got := mustTask(t, "task").Report; got != "late response" {
+		t.Fatalf("report = %q", got)
+	}
+}
+
+func TestReportRejectsExplicitEmptyFile(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.inspect = sample{state: "idle", seq: "13"}.observe
+	deliverTurn(t, codexPayload(t, "session", "one", "response", "secret prompt"))
+	code, _, stderr := invoke(f.terminal, "worker", "report", "run", "task", "-file", "")
+	if code != 1 || !strings.Contains(stderr, "-file is required") {
+		t.Fatalf("report with an empty filename = %d, %q", code, stderr)
+	}
+	if task := mustTask(t, "task"); task.State == "reported" || task.Report != "" {
+		t.Fatalf("invalid filename recorded a report: %+v", task)
 	}
 }

@@ -85,7 +85,7 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		}
 		return c.inspect(runID, taskID)
 	case "result":
-		return workerResult(runID, taskID, args)
+		return c.workerResult(runID, taskID, args)
 	case "report":
 		file := set.String("file", "", "report file")
 		confirmStopped := set.Bool("confirm-stopped", false, "verify terminal exit before reporting")
@@ -93,7 +93,13 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 			return nil, err
 		}
 		var report string
-		if *file != "" {
+		var fileProvided bool
+		set.Visit(func(f *flag.Flag) {
+			if f.Name == "file" {
+				fileProvided = true
+			}
+		})
+		if fileProvided {
 			var err error
 			report, err = readInput("file", *file)
 			if err != nil {
@@ -189,35 +195,35 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 	if err != nil {
 		return nil, err
 	}
-	record, err := recordedTerminal(previous)
-	if err != nil {
-		return nil, err
-	}
-	var inspectErr error
-	if record.Status != "exited" {
-		var observed transport.Terminal
-		observed, inspectErr = c.observe(record)
-		if inspectErr == nil || errors.Is(inspectErr, transport.ErrTerminalMissing) {
-			record = withObservation(previous, record, observed, inspectErr)
+	record, checkErr := c.reportTerminal(previous, confirmStopped)
+	if checkErr != nil {
+		// A receipt may finish the turn while the terminal is being queried.
+		current, err := loadTask(runID, taskID)
+		if err != nil {
+			return nil, err
+		}
+		if current.Attempt != previous.Attempt || sameSnapshot(current, previous) ||
+			current.Attempts[current.Attempt].Response == nil {
+			return nil, checkErr
+		}
+		previous = current
+		record, checkErr = c.reportTerminal(previous, confirmStopped)
+		if checkErr != nil {
+			return nil, checkErr
 		}
 	}
-	switch {
-	case confirmStopped && record.Status == "exited":
-		record.Dispatch = stopped
-	case confirmStopped && inspectErr == nil:
-		return nil, errors.New("recorded terminal has not exited")
-	case record.Status == "exited" || (!confirmStopped && errors.Is(inspectErr, transport.ErrTerminalMissing)):
-		if record.Turn != finished {
-			return nil, errors.New("terminal closed without a finished turn. Use worker retire, or after a verified exit check the work and report with -confirm-stopped")
+	if report == "" {
+		current, err := c.awaitResponse(runID, previous, record)
+		if err != nil {
+			return nil, err
 		}
-	case inspectErr != nil:
-		return nil, inspectErr
-	case record.Dispatch == sending:
-		return nil, errors.New("brief submission is unconfirmed")
-	case record.Dispatch != submitted:
-		return nil, errors.New("report requires a submitted brief")
-	case record.Status != "idle" || !turnOver(record.Turn):
-		return nil, fmt.Errorf("cannot report task %q while terminal is %s and turn is %s", taskID, record.Status, record.Turn)
+		if !sameSnapshot(current, previous) {
+			record, err = c.reportTerminal(current, confirmStopped)
+			if err != nil {
+				return nil, err
+			}
+			previous = current
+		}
 	}
 
 	run, err := runs.Update(runID, func(run *runs.Run) error {
@@ -259,6 +265,40 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		return nil, err
 	}
 	return run.Tasks[taskID], nil
+}
+
+func (c cli) reportTerminal(previous *runs.Task, confirmStopped bool) (terminalRecord, error) {
+	record, err := recordedTerminal(previous)
+	if err != nil {
+		return record, err
+	}
+	var inspectErr error
+	if record.Status != "exited" {
+		var observed transport.Terminal
+		observed, inspectErr = c.observe(record)
+		if inspectErr == nil || errors.Is(inspectErr, transport.ErrTerminalMissing) {
+			record = withObservation(previous, record, observed, inspectErr)
+		}
+	}
+	switch {
+	case confirmStopped && record.Status == "exited":
+		record.Dispatch = stopped
+	case confirmStopped && inspectErr == nil:
+		return record, errors.New("recorded terminal has not exited")
+	case record.Status == "exited" || (!confirmStopped && errors.Is(inspectErr, transport.ErrTerminalMissing)):
+		if record.Turn != finished {
+			return record, errors.New("terminal closed without a finished turn. Use worker retire, or after a verified exit check the work and report with -confirm-stopped")
+		}
+	case inspectErr != nil:
+		return record, inspectErr
+	case record.Dispatch == sending:
+		return record, errors.New("brief submission is unconfirmed")
+	case record.Dispatch != submitted:
+		return record, errors.New("report requires a submitted brief")
+	case record.Status != "idle" || !turnOver(record.Turn):
+		return record, fmt.Errorf("cannot report task %q while terminal is %s and turn is %s", previous.ID, record.Status, record.Turn)
+	}
+	return record, nil
 }
 
 func (c cli) start(runID, taskID string, args []string) (any, error) {
