@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -90,5 +91,35 @@ func TestResponseLockTimeout(t *testing.T) {
 	}
 	if err == nil || err.Error() != "timed out waiting for run lock" {
 		t.Fatalf("lock error = %v", err)
+	}
+}
+
+func TestPublishPrivateFile(t *testing.T) {
+	run := testRun(t, testRepo(t), 1)
+	for _, suffix := range []string{".brief", ".response"} {
+		t.Run(suffix, func(t *testing.T) {
+			pattern := "task-*" + suffix
+			before, err := publishPrivateFile(run.dir, pattern, "first")
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := publishPrivateFile(run.dir, pattern, "second")
+			if err != nil || after == before {
+				t.Fatalf("second publication = %q, %v", after, err)
+			}
+			for path, want := range map[string]string{before: "first", after: "second"} {
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if filepath.Dir(path) != run.dir || filepath.Ext(path) != suffix || info.Mode().Perm() != 0600 {
+					t.Fatalf("publication = %q, mode %o", path, info.Mode().Perm())
+				}
+				got, err := os.ReadFile(path)
+				if err != nil || string(got) != want {
+					t.Fatalf("publication content = %q, %v", got, err)
+				}
+			}
+		})
 	}
 }

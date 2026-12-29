@@ -38,23 +38,8 @@ func UpdateResponse(stateHome, id string, change func(*Run) error) error {
 }
 
 func (r *Run) StoreResponse(task *Task, response Response, text string) error {
-	if err := checkRunDir(r.dir); err != nil {
-		return err
-	}
-	// A stopped or rejected update may leave an unreferenced file. A later
-	// receipt gets a fresh filename and cannot overwrite committed data.
-	file, err := os.CreateTemp(r.dir, task.ID+"-*.response")
+	path, err := publishPrivateFile(r.dir, task.ID+"-*.response", text)
 	if err != nil {
-		return err
-	}
-	path := file.Name()
-	_, err = file.WriteString(text)
-	if err := finishFile(file, err); err != nil {
-		os.Remove(path)
-		return err
-	}
-	if err := syncDir(r.dir); err != nil {
-		os.Remove(path)
 		return err
 	}
 	response.File = path
