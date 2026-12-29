@@ -102,6 +102,8 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (bool, err
 			return false, errors.New("worker has a running turn")
 		case next.Turn == "" && next.Dispatch == submitted:
 			return false, errors.New("worker turn could not be verified")
+		case next.Dispatch == submitted && !turnOver(next.Turn):
+			return false, errors.New("submitted brief may still start. Close the tab and try again after the worker process ends")
 		default:
 			return false, nil
 		}

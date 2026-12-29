@@ -40,6 +40,7 @@ func TestLaunchRecordsProcessIdentity(t *testing.T) {
 }
 
 func TestRetireEvidence(t *testing.T) {
+	const mayStart = "submitted brief may still start. Close the tab and try again after the worker process ends"
 	missing := sample{err: transport.ErrTerminalMissing}
 	prompt := sample{state: "idle", seq: "11"}
 	startup := sample{status: "blocked", kind: "startup/trust", seq: "10"}
@@ -53,10 +54,12 @@ func TestRetireEvidence(t *testing.T) {
 		{name: "cmux exit takes precedence", dispatch: sending, observed: sample{status: "exited"}, process: true, wantInspect: true},
 		{name: "gone process after closing", dispatch: submitted, observed: missing, process: true, gone: true, wantInspect: true, wantProcess: true},
 		{name: "gone process with unclear submission", dispatch: sending, observed: prompt, process: true, gone: true, wantInspect: true, wantProcess: true},
-		{name: "prompt with a live process", dispatch: submitted, observed: prompt, process: true, confirm: true, wantInspect: true, wantProcess: true},
+		{name: "prompt with a live process after completion", dispatch: submitted, observed: sample{state: "done", seq: "11"}, process: true, confirm: true, wantInspect: true, wantProcess: true},
+		{name: "unchanged submitted baseline", dispatch: submitted, observed: sample{state: "done", seq: "10"}, refusal: mayStart, wantInspect: true},
+		{name: "typing acknowledgement after submission", dispatch: submitted, observed: prompt, process: true, confirm: true, refusal: mayStart, wantInspect: true, wantProcess: true},
 		{name: "prompt with pending brief", dispatch: pending, observed: prompt, wantInspect: true},
 		{name: "startup dialog with pending brief", dispatch: pending, observed: startup, wantInspect: true},
-		{name: "startup dialog with a previously submitted brief", dispatch: submitted, observed: startup, wantInspect: true},
+		{name: "startup dialog with a previously submitted brief", dispatch: submitted, observed: startup, refusal: mayStart, wantInspect: true},
 		{name: "old ledger explicit confirmation", dispatch: sending, observed: missing, confirm: true, usedFlag: true, wantInspect: true},
 		{name: "old ledger needs confirmation", dispatch: submitted, observed: missing, refusal: "-confirm-stopped", wantInspect: true},
 		{name: "no recorded terminal confirmed", confirm: true, usedFlag: true},
@@ -80,7 +83,7 @@ func TestRetireEvidence(t *testing.T) {
 				if _, err := updateTask("run", "task", func(task *runs.Task) error {
 					record := terminalRecord{
 						Terminal: transport.Terminal{ID: "term_test", Status: tc.stored},
-						Dispatch: tc.dispatch, Turn: notStarted, BaselineState: "idle", BaselineSequence: "10",
+						Dispatch: tc.dispatch, Turn: notStarted, BaselineState: "done", BaselineSequence: "10",
 					}
 					if tc.process {
 						record.ProcessIdentity = testProcess
@@ -124,6 +127,11 @@ func TestRetireEvidence(t *testing.T) {
 				requireCLIError(t, f.terminal, tc.refusal, args...)
 				if got := mustTask(t, "task"); !sameSnapshot(got, before) {
 					t.Fatalf("refusal changed task: %+v", got)
+				}
+				if tc.refusal == mayStart {
+					if _, err := runs.Reserve("run", runs.Reservation{ID: "next", Tree: f.repo, Brief: "work"}); err == nil || !strings.Contains(err.Error(), `task "task"`) || !strings.Contains(err.Error(), "holds its worktree") {
+						t.Fatalf("reservation after refused retirement: %v", err)
+					}
 				}
 			}
 			if inspected != tc.wantInspect || checked != tc.wantProcess {
