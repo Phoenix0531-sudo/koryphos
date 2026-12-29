@@ -620,6 +620,21 @@ func TestWaitExitWithoutAgentRow(t *testing.T) {
 	}
 }
 
+func TestWaitShowsStructuredQueryFailure(t *testing.T) {
+	f := fixture(t, 1)
+	cmuxSendFixture(t, f, 0)
+	terminal := systemTerminal
+	mustInvoke(t, terminal, "worker", "start", "run", "task", "-brief", f.brief)
+
+	clock := &fakeClock{}
+	clock.install(&terminal)
+	t.Setenv("KORY_CLI_TEST_STATUS_FAILURE", "1")
+	checkWorkerResult(t, terminal, 3, "task", "socket.unavailable: connection refused", "worker", "wait", "run", "task", "-timeout", "10m")
+	if elapsed := clock.time.Sub(time.Time{}); elapsed != 2*time.Second {
+		t.Fatalf("query failures returned after %v, want two poll intervals", elapsed)
+	}
+}
+
 func cmuxSendFixture(t *testing.T, f testFixture, sendCode int) string {
 	t.Helper()
 	file := filepath.Join(filepath.Dir(f.brief), "cmux-fixture")
@@ -657,6 +672,10 @@ case "$2 $3" in
 				printf '{"id":"term_fixture","tab_id":"tab_fixture","running":true}\n'
 				;;
 			status)
+				if [ "$KORY_CLI_TEST_STATUS_FAILURE" = 1 ]; then
+					printf '%s\n' '{"code":"socket.unavailable","message":"connection\nrefused"}'
+					exit 1
+				fi
 				if [ -f "$KORY_CLI_TEST_SUBMISSION" ]; then
 					printf '[{"app":"codex","state":"working","updated_seq":"2"}]\n'
 				else
@@ -686,6 +705,7 @@ esac
 	t.Setenv("KORY_CLI_TEST_SUBMISSION", file+".brief")
 	t.Setenv("KORY_CLI_TEST_EXIT", strconv.Itoa(sendCode))
 	t.Setenv("KORY_CLI_TEST_EXIT_WHEN", "")
+	t.Setenv("KORY_CLI_TEST_STATUS_FAILURE", "")
 	return file
 }
 

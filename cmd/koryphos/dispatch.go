@@ -128,11 +128,15 @@ func recordLaunch(runID, taskID string, terminal transport.Terminal, launchErr e
 		}
 		record := terminalRecord{Terminal: terminal, Dispatch: pending, Turn: notStarted}
 		if task.State == "reserved" || task.State == "uncertain" {
+			cause := ""
+			if launchErr != nil {
+				cause = ": " + strings.Join(strings.Fields(launchErr.Error()), " ")
+			}
 			switch {
 			case terminal.ID == "":
-				task.State, task.Blocker = "uncertain", "launch did not confirm a terminal. Locate the worker before starting another"
+				task.State, task.Blocker = "uncertain", "launch did not confirm a terminal"+cause+". Locate the worker "+workerName(runID, task.ID)+" before starting another"
 			case launchErr != nil:
-				task.State, task.Blocker = "uncertain", "launch returned an error with a terminal identity. Run worker inspect or resume"
+				task.State, task.Blocker = "uncertain", "launch returned an error with a terminal identity"+cause+". Run worker inspect or resume"
 			default:
 				applyObservation(task, &record, nil)
 			}
@@ -582,7 +586,12 @@ func markUnrecorded(runID string, previous *runs.Task) (*runs.Task, error) {
 	return updateTask(runID, previous.ID, func(task *runs.Task) error {
 		if sameSnapshot(task, previous) {
 			switch task.State {
-			case "reserved", "active", "blocked", "uncertain":
+			case "uncertain":
+				if task.Blocker != "" {
+					return nil
+				}
+				fallthrough
+			case "reserved", "active", "blocked":
 				task.State = "uncertain"
 				task.Blocker = "launch has no verifiable terminal identity for " + workerName(runID, task.ID) + ". Locate the worker before starting another"
 			}

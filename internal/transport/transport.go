@@ -440,15 +440,15 @@ func (c cli) json(timeout time.Duration, input string, args ...string) ([]byte, 
 }
 
 type cliError struct {
-	cause  error
-	stderr string
+	cause      error
+	diagnostic string
 }
 
 func (e *cliError) Error() string {
-	if e.stderr == "" {
+	if e.diagnostic == "" {
 		return e.cause.Error()
 	}
-	return e.cause.Error() + ": " + e.stderr
+	return e.cause.Error() + ": " + e.diagnostic
 }
 
 func (e *cliError) Unwrap() error { return e.cause }
@@ -468,7 +468,19 @@ func (c cli) run(timeout time.Duration, input string, args ...string) ([]byte, e
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	return out, &cliError{cause: err, stderr: strings.TrimSpace(stderr.String())}
+	diagnostic := strings.TrimSpace(stderr.String())
+	if diagnostic == "" {
+		var response struct{ Code, Message string }
+		if json.Unmarshal(out, &response) == nil {
+			if code := strings.Join(strings.Fields(response.Code), " "); code != "" {
+				diagnostic = fmt.Sprintf("%.128s", code)
+				if message := strings.Join(strings.Fields(response.Message), " "); message != "" {
+					diagnostic += fmt.Sprintf(": %.512s", message)
+				}
+			}
+		}
+	}
+	return out, &cliError{cause: err, diagnostic: diagnostic}
 }
 
 func commandExit(err error, code int) bool {
@@ -480,7 +492,7 @@ func hasErrorCode(out []byte, err error, code string) bool {
 	var response struct{ Code string }
 	var failure *cliError
 	if len(bytes.TrimSpace(out)) == 0 && errors.As(err, &failure) {
-		out = []byte(failure.stderr)
+		out = []byte(failure.diagnostic)
 	}
 	return json.Unmarshal(out, &response) == nil && response.Code == code
 }
