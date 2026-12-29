@@ -1,0 +1,320 @@
+package runs
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"syscall"
+	"time"
+)
+
+const ledgerName = "run.json"
+
+var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+func checkName(name string) error {
+	if !validName.MatchString(name) {
+		return fmt.Errorf("invalid name %q: use 1–128 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit", name)
+	}
+	return nil
+}
+
+// Dir returns the absolute path for a run without creating it.
+func Dir(id string) (string, error) {
+	if err := checkName(id); err != nil {
+		return "", err
+	}
+	stateHome := os.Getenv("XDG_STATE_HOME")
+	if stateHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		stateHome = filepath.Join(home, ".local", "state")
+	}
+	if !filepath.IsAbs(stateHome) {
+		return "", fmt.Errorf("state home must be absolute: %q", stateHome)
+	}
+	return filepath.Join(stateHome, "koryphos", id), nil
+}
+
+// Create initializes a new ledger. Repo records the canonical common Git directory.
+func Create(id, repo string, limit int) (*Run, error) {
+	dir, err := Dir(id)
+	if err != nil {
+		return nil, err
+	}
+	if limit < 1 {
+		return nil, fmt.Errorf("run limit must be positive")
+	}
+	common, err := commonDir(repo)
+	if err != nil {
+		return nil, err
+	}
+	app := filepath.Dir(dir)
+	if err := ensureStateHome(filepath.Dir(app)); err != nil {
+		return nil, err
+	}
+	if err := makePrivateDir(app); err != nil {
+		return nil, err
+	}
+	if err := makePrivateDir(dir); err != nil {
+		return nil, err
+	}
+	lock, err := lockRun(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+
+	if _, err := os.Lstat(filepath.Join(dir, ledgerName)); !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("run %q already exists", id)
+	}
+	now := time.Now().UTC()
+	r := &Run{ID: id, Repo: common, Limit: limit, Tasks: make(map[string]*Task), CreatedAt: now, UpdatedAt: now, dir: dir}
+	if err := writeRun(dir, r, os.Rename); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// Load reads one complete snapshot. The returned run is independent of later updates.
+func Load(id string) (*Run, error) {
+	dir, err := Dir(id)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRunDir(dir); err != nil {
+		return nil, err
+	}
+	return readRun(dir, id)
+}
+
+// Update serializes a read, change and commit with an exclusive per-run flock.
+// A callback error leaves the previous ledger visible.
+func Update(id string, change func(*Run) error) (*Run, error) {
+	return update(id, change, os.Rename)
+}
+
+func update(id string, change func(*Run) error, rename func(string, string) error) (*Run, error) {
+	if change == nil {
+		return nil, fmt.Errorf("run update requires a callback")
+	}
+	dir, err := Dir(id)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRunDir(dir); err != nil {
+		return nil, err
+	}
+	lock, err := lockRun(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+
+	r, err := readRun(dir, id)
+	if err != nil {
+		return nil, err
+	}
+	repo, created := r.Repo, r.CreatedAt
+	before := make(map[string]Task, len(r.Tasks))
+	for id, task := range r.Tasks {
+		snapshot := *task
+		snapshot.Deps = slices.Clone(task.Deps)
+		snapshot.Config = slices.Clone(task.Config)
+		snapshot.Terminal = slices.Clone(task.Terminal)
+		before[id] = snapshot
+	}
+	if err := change(r); err != nil {
+		return nil, err
+	}
+	if r.Repo != repo || r.CreatedAt != created {
+		return nil, fmt.Errorf("run repository and creation time are immutable")
+	}
+	if err := validateRun(r, id); err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	r.UpdatedAt = now
+	for id, task := range r.Tasks {
+		if previous, ok := before[id]; ok && !reflect.DeepEqual(previous, *task) {
+			task.UpdatedAt = now
+		}
+	}
+	if err := writeRun(dir, r, rename); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func validateRun(r *Run, id string) error {
+	if r.ID != id || !filepath.IsAbs(r.Repo) || r.Limit < 1 || r.Tasks == nil {
+		return fmt.Errorf("invalid ledger for run %q", id)
+	}
+	for id, task := range r.Tasks {
+		if err := checkName(id); err != nil {
+			return err
+		}
+		if task == nil || task.ID != id {
+			return fmt.Errorf("invalid task entry %q", id)
+		}
+		switch task.State {
+		case "reserved", "active", "uncertain", "blocked", "failed", "reported", "reviewed", "stale":
+		default:
+			return fmt.Errorf("invalid state %q for task %q", task.State, id)
+		}
+	}
+	return nil
+}
+
+func readRun(dir, id string) (*Run, error) {
+	file, err := openPrivate(filepath.Join(dir, ledgerName), syscall.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(file)
+	if err != nil {
+		return nil, err
+	}
+	r := &Run{dir: dir}
+	if err := json.Unmarshal(raw, r); err != nil {
+		return nil, fmt.Errorf("read run %q: %w", id, err)
+	}
+	if err := validateRun(r, id); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func writeRun(dir string, r *Run, rename func(string, string) error) error {
+	file, err := os.CreateTemp(dir, ".run-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	encoder := json.NewEncoder(file)
+	encoder.SetIndent("", "  ")
+	if err := finishFile(file, encoder.Encode(r)); err != nil {
+		return err
+	}
+	if err := rename(file.Name(), filepath.Join(dir, ledgerName)); err != nil {
+		return err
+	}
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("run ledger was renamed but syncing its directory failed: %w", err)
+	}
+	return nil
+}
+
+// finishFile closes even after a write error, and reports a sync or close error
+// before the caller can publish a reference to the file.
+func finishFile(file *os.File, writeErr error) error {
+	if writeErr == nil {
+		writeErr = file.Sync()
+	}
+	return errors.Join(writeErr, file.Close())
+}
+
+func syncDir(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+func ensureStateHome(path string) error {
+	info, err := os.Stat(path)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("state home component %q is not a directory", path)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(path)
+	if err := ensureStateHome(parent); err != nil {
+		return err
+	}
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return syncDir(parent)
+}
+
+func makePrivateDir(path string) error {
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if err := checkPrivateDir(path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+func checkPrivateDir(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("expected a private directory at %q", path)
+	}
+	return nil
+}
+
+func checkRunDir(dir string) error {
+	if err := checkPrivateDir(filepath.Dir(dir)); err != nil {
+		return err
+	}
+	return checkPrivateDir(dir)
+}
+
+func openPrivate(path string, flags int) (*os.File, error) {
+	fd, err := syscall.Open(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	file := os.NewFile(uintptr(fd), path)
+	info, err := file.Stat()
+	if err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0) {
+		err = fmt.Errorf("expected a private regular file at %q", path)
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+func lockRun(dir string) (*os.File, error) {
+	file, err := openPrivate(filepath.Join(dir, "run.lock"), syscall.O_RDWR|syscall.O_CREAT)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			file.Close()
+			return nil, fmt.Errorf("lock run %q: %w", dir, err)
+		}
+		return file, nil
+	}
+}

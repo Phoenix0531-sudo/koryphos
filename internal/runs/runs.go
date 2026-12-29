@@ -1,0 +1,307 @@
+// Package runs stores local task reservations and Git review evidence.
+package runs
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Run is a snapshot of a run ledger. Mutate persistent runs inside Update.
+type Run struct {
+	ID        string           `json:"id"`
+	Repo      string           `json:"repo"`
+	Limit     int              `json:"limit"`
+	Tasks     map[string]*Task `json:"tasks"`
+	CreatedAt time.Time        `json:"created_at"`
+	UpdatedAt time.Time        `json:"updated_at"`
+
+	dir string
+}
+
+// Task records a worktree reservation, its dispatch state and review evidence.
+type Task struct {
+	ID          string          `json:"id"`
+	Tree        string          `json:"tree"`
+	Branch      string          `json:"branch"`
+	Start       string          `json:"start"`
+	Brief       string          `json:"brief"`
+	State       string          `json:"state"`
+	Blocker     string          `json:"blocker"`
+	Report      string          `json:"report"`
+	Reviewed    string          `json:"reviewed"`
+	Deps        []string        `json:"deps"`
+	Attempt     int             `json:"attempt"`
+	Config      json.RawMessage `json:"config,omitempty"`
+	Terminal    json.RawMessage `json:"terminal,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
+	StaleFrom   string          `json:"stale_from,omitempty"`
+	StaleReason string          `json:"stale_reason,omitempty"`
+}
+
+// Reserve records one attempt and writes its brief as a private file.
+// Call it inside Update to hold the run lock through ledger publication.
+func (r *Run) Reserve(id, tree, brief string, deps []string, config json.RawMessage) error {
+	return r.ReserveLimited(id, tree, brief, deps, config, r.Limit)
+}
+func (r *Run) ReserveLimited(id, tree, brief string, deps []string, config json.RawMessage, limit int) error {
+	if err := checkName(id); err != nil {
+		return err
+	}
+	if r.dir == "" || r.Tasks == nil {
+		return fmt.Errorf("reservation requires an initialized run")
+	}
+	if _, exists := r.Tasks[id]; exists {
+		return fmt.Errorf("task %q already exists", id)
+	}
+	if len(config) > 0 && !json.Valid(config) {
+		return fmt.Errorf("invalid JSON configuration for task %q", id)
+	}
+	inFlight := 0
+	for _, task := range r.Tasks {
+		if task.holdsSlot() {
+			inFlight++
+		}
+	}
+	limit = min(limit, r.Limit)
+	if inFlight >= limit {
+		return fmt.Errorf("run %q has reached its concurrency limit of %d", r.ID, limit)
+	}
+
+	evidence := newEvidence(r)
+	seen := make(map[string]bool, len(deps))
+	for _, dep := range deps {
+		if err := checkName(dep); err != nil {
+			return err
+		}
+		if dep == id || seen[dep] {
+			return fmt.Errorf("invalid repeated or self dependency %q for task %q", dep, id)
+		}
+		seen[dep] = true
+		if err := evidence.reviewed(dep); err != nil {
+			return err
+		}
+	}
+	actual, err := evidence.checkout(tree)
+	if err != nil {
+		return err
+	}
+	path, err := writeBrief(r.dir, id, brief)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	r.Tasks[id] = &Task{
+		ID: id, Tree: actual.root, Branch: actual.branch, Start: actual.head,
+		Brief: path, State: "reserved", Deps: slices.Clone(deps), Attempt: 1,
+		Config: slices.Clone(config), CreatedAt: now, UpdatedAt: now,
+	}
+	return nil
+}
+
+func (task *Task) holdsSlot() bool {
+	state := task.State
+	if state == "stale" {
+		state = task.StaleFrom
+	}
+	switch state {
+	case "reserved", "active", "uncertain", "blocked":
+		return true
+	default:
+		return false
+	}
+}
+
+func writeBrief(dir, id, brief string) (string, error) {
+	if err := checkRunDir(dir); err != nil {
+		return "", err
+	}
+	// A stopped or rejected update may leave an unreferenced brief. A later
+	// reservation gets a fresh filename and cannot overwrite committed data.
+	file, err := os.CreateTemp(dir, id+"-*.brief")
+	if err != nil {
+		return "", err
+	}
+	path := file.Name()
+	_, err = file.WriteString(brief)
+	if err := finishFile(file, err); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	if err := syncDir(dir); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+// Review records the explicitly supplied full HEAD of a reported task.
+func (r *Run) Review(id, revision string) error {
+	if err := checkName(id); err != nil {
+		return err
+	}
+	task := r.Tasks[id]
+	if task == nil {
+		return fmt.Errorf("unknown task %q", id)
+	}
+	if task.State != "reported" || strings.TrimSpace(task.Report) == "" {
+		return fmt.Errorf("task %q requires a reported state and report content", id)
+	}
+	if revision == "" {
+		return fmt.Errorf("task %q requires an explicit reviewed revision", id)
+	}
+	evidence := newEvidence(r)
+	actual, err := evidence.taskCheckout(task)
+	if err != nil {
+		return err
+	}
+	if revision != actual.head {
+		return fmt.Errorf("task %q review revision %q does not match HEAD %s", id, revision, actual.head)
+	}
+	if err := evidence.dependencies(task); err != nil {
+		return err
+	}
+	task.Reviewed = actual.head
+	task.State = "reviewed"
+	task.StaleFrom = ""
+	task.StaleReason = ""
+	task.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+// Reconcile marks tasks stale when their Git or dependency evidence no longer
+// holds. It preserves reports, references, and reviewed revisions. An
+// inconclusive Git probe aborts reconciliation before any tasks are changed.
+func (r *Run) Reconcile() error {
+	if err := validateRun(r, r.ID); err != nil {
+		return err
+	}
+	evidence := newEvidence(r)
+	stale := make(map[*Task]error)
+	for _, task := range r.Tasks {
+		if task.State == "stale" {
+			continue
+		}
+		var err error
+		if task.State == "reviewed" {
+			err = evidence.reviewed(task.ID)
+		} else {
+			_, err = evidence.taskCheckout(task)
+			if err == nil {
+				err = evidence.dependencies(task)
+			}
+		}
+		if errors.Is(err, errCheckoutProbe) {
+			return fmt.Errorf("reconcile task %q: %w", task.ID, err)
+		}
+		if err != nil {
+			stale[task] = err
+		}
+	}
+	now := time.Now().UTC()
+	for task, err := range stale {
+		task.StaleFrom = task.State
+		task.State = "stale"
+		task.StaleReason = err.Error()
+		task.UpdatedAt = now
+	}
+	return nil
+}
+
+type checkoutResult struct {
+	value checkout
+	err   error
+}
+
+var errCheckoutProbe = errors.New("could not verify Git checkout")
+
+type gitEvidence struct {
+	run       *Run
+	checkouts map[string]checkoutResult
+	reviews   map[string]error
+}
+
+func newEvidence(r *Run) *gitEvidence {
+	return &gitEvidence{
+		run: r, checkouts: make(map[string]checkoutResult), reviews: make(map[string]error),
+	}
+}
+
+func (e *gitEvidence) checkout(tree string) (checkout, error) {
+	result, ok := e.checkouts[tree]
+	if !ok {
+		result.value, result.err = readCheckout(tree)
+		if result.value.common != "" && result.value.common != e.run.Repo {
+			result.err = fmt.Errorf("worktree %q belongs to Git repository %q, expected %q", tree, result.value.common, e.run.Repo)
+		} else if result.err != nil && !errors.Is(result.err, errInvalidCheckout) {
+			result.err = fmt.Errorf("%w: %w", errCheckoutProbe, result.err)
+		}
+		e.checkouts[tree] = result
+	}
+	return result.value, result.err
+}
+
+func (e *gitEvidence) taskCheckout(task *Task) (checkout, error) {
+	actual, err := e.checkout(task.Tree)
+	if err != nil && !errors.Is(err, errCheckoutProbe) && actual.common != e.run.Repo {
+		return checkout{}, err
+	}
+	if (actual.root != "" && task.Tree != actual.root) ||
+		(actual.branch != "" && task.Branch != actual.branch) {
+		return checkout{}, fmt.Errorf("task %q worktree or branch changed (found %q on %q)", task.ID, actual.root, actual.branch)
+	}
+	return actual, err
+}
+
+func (e *gitEvidence) dependencies(task *Task) error {
+	for _, id := range task.Deps {
+		if err := e.reviewed(id); err != nil {
+			return fmt.Errorf("dependency %q of task %q: %w", id, task.ID, err)
+		}
+	}
+	return nil
+}
+
+func (e *gitEvidence) reviewed(id string) error {
+	if err, ok := e.reviews[id]; ok {
+		return err
+	}
+	// A review is valid only after every ancestor has been checked.
+	e.reviews[id] = fmt.Errorf("cyclic dependency at task %q", id)
+	err := e.checkReview(id)
+	e.reviews[id] = err
+	return err
+}
+
+func (e *gitEvidence) checkReview(id string) error {
+	task := e.run.Tasks[id]
+	if task == nil {
+		return fmt.Errorf("missing dependency %q", id)
+	}
+	if task.State != "reviewed" || task.Reviewed == "" || strings.TrimSpace(task.Report) == "" {
+		return fmt.Errorf("task %q has no accepted review", id)
+	}
+	actual, err := e.taskCheckout(task)
+	if err != nil {
+		return err
+	}
+	if task.Reviewed != actual.head {
+		return fmt.Errorf("task %q reviewed %s, current HEAD is %s", id, task.Reviewed, actual.head)
+	}
+	return e.dependencies(task)
+}
+
+func (r *Run) FollowUp(task *Task, brief string) error {
+	path, err := writeBrief(r.dir, task.ID, brief)
+	if err != nil {
+		return err
+	}
+	task.Brief = path
+	task.Attempt++
+	return nil
+}

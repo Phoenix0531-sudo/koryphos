@@ -1,0 +1,351 @@
+package profile
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func testConfig(t *testing.T) (root, user, project string) {
+	t.Helper()
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	root = t.TempDir()
+	return root, filepath.Join(xdg, "koryphos", "config.toml"), filepath.Join(root, ".koryphos.toml")
+}
+
+func writeFile(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResolveDefaultsAndList(t *testing.T) {
+	root, user, project := testConfig(t)
+	got, err := Resolve(root, "", Settings{}, Settings{})
+	want := Settings{Harness: "codex", Mode: "interactive", Sandbox: "workspace-write", Placement: "tab", Concurrency: 4}
+	if err != nil || got != want {
+		t.Fatalf("Resolve = %+v, %v; want %+v", got, err, want)
+	}
+	writeFile(t, user, Example+"\n[profiles.zeta]\n[profiles.same]\n", 0600)
+	writeFile(t, project, "[profiles.alpha]\n[profiles.same]\n", 0600)
+	names, err := List(root)
+	if want := []string{"alpha", "default", "same", "zeta"}; err != nil || !reflect.DeepEqual(names, want) {
+		t.Fatalf("List = %v, %v; want %v", names, err, want)
+	}
+	if _, err := Resolve(root, "missing", Settings{}, Settings{}); err == nil {
+		t.Fatal("expected an error for an unknown profile")
+	}
+}
+
+func TestResolvePrecedence(t *testing.T) {
+	root, user, project := testConfig(t)
+	writeFile(t, user, `concurrency = 2
+placement = "right"
+[accounts]
+team = "/absolute/account home"
+[profiles.delivery]
+model = "user-model"
+account = "team"
+native_profile = "review"
+effort = "low"
+skill = "user-skill"
+concurrency = 3
+`, 0600)
+	writeFile(t, project, `concurrency = 5
+placement = "down"
+[profiles.delivery]
+model = "project-model"
+effort = "medium"
+mode = "exec"
+concurrency = 6
+`, 0600)
+	invocation := Settings{Effort: "high", Model: "invocation-model", Skill: "invocation-skill"}
+	worker := Settings{Model: "worker-model", Workflow: "worker-workflow"}
+	got, err := Resolve(root, "delivery", invocation, worker)
+	want := Settings{Harness: "codex", Model: "worker-model", Effort: "high", Account: "team", Sandbox: "workspace-write",
+		Skill: "invocation-skill", Workflow: "worker-workflow", Mode: "exec", Placement: "down", NativeProfile: "review", Concurrency: 6}
+	if err != nil || got != want {
+		t.Fatalf("Resolve = %+v, %v; want %+v", got, err, want)
+	}
+	got, err = Resolve(root, "delivery", Settings{Placement: "tab", Concurrency: 7}, Settings{Concurrency: 8})
+	if err != nil || got.Model != "project-model" || got.Skill != "user-skill" || got.Concurrency != 8 || got.Placement != "tab" {
+		t.Fatalf("Resolve = %+v, %v", got, err)
+	}
+}
+
+func TestUserConfigHomeFallback(t *testing.T) {
+	root, _, _ := testConfig(t)
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	writeFile(t, filepath.Join(homeDir, ".config", "koryphos", "config.toml"), "concurrency = 9", 0600)
+	got, err := Resolve(root, "", Settings{}, Settings{})
+	if err != nil || got.Concurrency != 9 {
+		t.Fatalf("Resolve = %+v, %v", got, err)
+	}
+}
+
+func TestConfigRejectsSymlinkToFIFO(t *testing.T) {
+	root, _, project := testConfig(t)
+	fifo := filepath.Join(t.TempDir(), "config-pipe")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(fifo, project); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := List(root)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "regular file") {
+			t.Fatalf("List error = %v; want a regular-file error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("List blocked on a FIFO with no writer")
+	}
+}
+
+func TestConfigSizeLimit(t *testing.T) {
+	root, _, project := testConfig(t)
+	const maxSize = 1 << 20
+	content := "#" + strings.Repeat("x", maxSize-1)
+	writeFile(t, project, content, 0600)
+	if _, err := List(root); err != nil {
+		t.Fatalf("List rejected config at the size limit: %v", err)
+	}
+	writeFile(t, project, content+"x", 0600)
+	if _, err := List(root); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("List error = %v; want a size-limit error", err)
+	}
+}
+
+func TestStrictConfiguration(t *testing.T) {
+	for _, tt := range []struct {
+		name, input string
+		project     bool
+	}{
+		{name: "unknown", input: "extra = 1"},
+		{name: "case sensitive", input: "Concurrency = 4"},
+		{name: "profile case sensitive", input: "[profiles.default]\nHarness = 'codex'"},
+		{name: "wrong type", input: "concurrency = '4'"},
+		{name: "wrong profile shape", input: "[[profiles.default]]"},
+		{name: "wrong settings shape", input: "[profiles.default.model]"},
+		{name: "duplicate", input: "concurrency = 2\nconcurrency = 3"},
+		{name: "zero", input: "concurrency = 0"},
+		{name: "empty", input: "[profiles.default]\nmode = ''"},
+		{name: "relative account", input: "[accounts]\nwork = '~/codex'"},
+		{name: "bad alias", input: "[accounts]\n'-work' = '/codex'"},
+		{name: "missing account", input: "[profiles.default]\naccount = 'work'"},
+		{name: "project accounts table", input: "[accounts]", project: true},
+		{name: "project account selection", input: "[profiles.other]\naccount = 'work'", project: true},
+		{name: "project native profile", input: "[profiles.other]\nnative_profile = 'work'", project: true},
+		{name: "sandbox downgrade", input: "[profiles.other]\nsandbox = 'danger-full-access'", project: true},
+		{name: "Claude automatic edits", input: "[profiles.other]\nsandbox = 'acceptEdits'", project: true},
+		{name: "option injection", input: "[profiles.other]\nmodel = '--config'", project: true},
+		{name: "executable", input: "[profiles.other]\nexecutable = '/bin/sh'", project: true},
+		{name: "arbitrary flags", input: "[profiles.other]\nflags = ['-c']", project: true},
+		{name: "secrets", input: "[profiles.other.env]\nTOKEN = 'example'", project: true},
+		{name: "bad skill", input: "[profiles.other]\nskill = '$review'", project: true},
+		{name: "bad workflow", input: "[profiles.other]\nworkflow = '/review'", project: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, user, project := testConfig(t)
+			path := user
+			if tt.project {
+				path = project
+			}
+			writeFile(t, path, tt.input, 0600)
+			if _, err := List(root); err == nil {
+				t.Fatal("List accepted invalid config")
+			}
+			if _, err := Resolve(root, "", Settings{}, Settings{Model: "test"}); err == nil {
+				t.Fatal("Resolve accepted invalid config")
+			}
+		})
+	}
+}
+
+func TestProjectSandboxCannotWeakenUserProfile(t *testing.T) {
+	root, user, project := testConfig(t)
+	writeFile(t, user, "[profiles.default]\nsandbox = 'read-only'", 0600)
+	writeFile(t, project, "[profiles.default]\nsandbox = 'workspace-write'", 0600)
+	if _, err := Resolve(root, "", Settings{}, Settings{}); err == nil {
+		t.Fatal("expected a downgrade error")
+	}
+}
+
+func TestCommandCodex(t *testing.T) {
+	root, user, _ := testConfig(t)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	codex := filepath.Join(bin, "codex")
+	writeFile(t, codex, "#!/bin/sh\nexit 99\n", 0700)
+	got, err := Command(Settings{}, root, "")
+	if want := []string{codex, "-C", root, "--approve-for-me"}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Command = %v, %v; want %v", got, err, want)
+	}
+
+	writeFile(t, user, "[accounts]\nwork = '/absolute/account home'\n", 0600)
+	s := Settings{Mode: "exec", Account: "work", Model: "model", Effort: "high", Speed: "fast", NativeProfile: "native", Skill: "review", Workflow: "plan"}
+	// The manager can persist resolved settings as JSON before dispatch.
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"native_profile":"native"`) {
+		t.Fatalf("incorrect JSON field name: %s", data)
+	}
+	var reloaded Settings
+	if err := json.Unmarshal(data, &reloaded); err != nil || reloaded != s {
+		t.Fatalf("settings round trip = %+v, %v", reloaded, err)
+	}
+	report := filepath.Join(root, "report with spaces.md")
+	got, err = Command(reloaded, root, report)
+	want := []string{"/usr/bin/env", "CODEX_HOME=/absolute/account home", codex, "exec", "-o", report, "--no-subagents",
+		"-C", root, "--approve-for-me", "-m", "model", "-p", "native", "-c", "model_reasoning_effort=high", "-c", "service_tier=fast", "--"}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Command = %v, %v; want %v", got, err, want)
+	}
+	got, err = Command(Settings{Sandbox: "read-only"}, root, "")
+	if want := []string{codex, "-C", root, "--sandbox", "read-only"}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Command = %v, %v; want %v", got, err, want)
+	}
+}
+
+func TestProfilePathsPreserveSymlinkParents(t *testing.T) {
+	testConfig(t)
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	child := filepath.Join(repo, "child")
+	if err := os.MkdirAll(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(child, filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	codex := filepath.Join(bin, "codex")
+	writeFile(t, codex, "#!/bin/sh\nexit 99\n", 0700)
+	writeFile(t, filepath.Join(repo, ".koryphos.toml"), "[profiles.project]", 0600)
+	writeFile(t, filepath.Join(repo, "koryphos", "config.toml"), "[profiles.user]", 0600)
+	dir := base + "/link/.."
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Chdir(base)
+
+	report := dir + "/report.md"
+	want := []string{codex, "exec", "-o", report, "--no-subagents", "-C", dir, "--approve-for-me", "--"}
+	for _, root := range []string{dir, "link/.."} {
+		got, err := Command(Settings{Mode: "exec"}, root, root+"/report.md")
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("Command for %q = %v, %v; want %v", root, got, err, want)
+		}
+		names, err := List(root)
+		if want := []string{"default", "project", "user"}; err != nil || !reflect.DeepEqual(names, want) {
+			t.Errorf("List for %q = %v, %v; want %v", root, names, err, want)
+		}
+	}
+}
+
+func TestCommandClaude(t *testing.T) {
+	dir := t.TempDir()
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	claude := filepath.Join(bin, "claude")
+	writeFile(t, claude, "#!/bin/sh\nexit 99\n", 0700)
+	got, err := Command(Settings{Harness: "claude", Model: "sonnet", Effort: "high", Sandbox: "plan"}, dir, "")
+	want := []string{claude, "--model", "sonnet", "--effort", "high", "--permission-mode", "plan"}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Command = %v, %v; want %v", got, err, want)
+	}
+}
+
+func TestCommandOpenCode(t *testing.T) {
+	dir := t.TempDir()
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	binary := filepath.Join(bin, "opencode")
+	writeFile(t, binary, "#!/bin/sh\nexit 99\n", 0700)
+	got, err := Command(Settings{Harness: "opencode"}, dir, "")
+	if want := []string{binary, dir}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Command = %v, %v; want %v", got, err, want)
+	}
+}
+
+func TestOpenCodeModelFailsClosed(t *testing.T) {
+	dir, _, project := testConfig(t)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	marker := filepath.Join(bin, "help-probe")
+	t.Setenv("TEST_OPENCODE_PROBE_MARKER", marker)
+	writeFile(t, filepath.Join(bin, "opencode"), `#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = --help ] || exit 99
+printf '%s\n' "$PWD" > "$TEST_OPENCODE_PROBE_MARKER"
+if [ "$PWD" = / ]; then
+    printf '%s\n' 'Options:' '  -m, --model  model to use'
+else
+    printf '%s\n' 'Options:' '  --session  session ID'
+fi
+`, 0700)
+	withModel := Settings{Harness: "opencode", Model: "provider/model"}
+	if got, err := Command(withModel, dir, ""); got != nil || err == nil || !strings.Contains(err.Error(), "model") {
+		t.Errorf("Command = %v, %v; want a model error", got, err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("help probe marker should be absent, stat error = %v", err)
+	}
+	writeFile(t, project, "[profiles.default]\nharness = 'opencode'\nmodel = 'provider/model'\n", 0600)
+	if _, err := Resolve(dir, "", Settings{}, Settings{}); err == nil || !strings.Contains(err.Error(), "model") {
+		t.Errorf("Resolve error = %v; want a model error", err)
+	}
+}
+
+func TestCommandRejectsUnsupportedSettings(t *testing.T) {
+	root, _, _ := testConfig(t)
+	t.Setenv("PATH", t.TempDir())
+	for _, tt := range []struct {
+		settings Settings
+		message  string
+	}{
+		{Settings{Harness: "/bin/sh"}, "harness"},
+		{Settings{Mode: "exec"}, "report"},
+		{Settings{Model: "--sandbox"}, "model"},
+		{Settings{Skill: "bad skill"}, "skill"},
+		{Settings{Workflow: "/work"}, "workflow"},
+		{Settings{Account: "missing"}, "unknown account"},
+		{Settings{Effort: "max"}, "Codex effort"},
+		{Settings{Sandbox: "danger-full-access"}, "sandbox"},
+		{Settings{Harness: "claude", Mode: "exec"}, "mode"},
+		{Settings{Harness: "claude", Speed: "fast"}, "speed"},
+		{Settings{Harness: "claude", Sandbox: "workspace-write"}, "permission mode"},
+		{Settings{Harness: "opencode", Account: "work"}, "account"},
+		{Settings{Harness: "opencode", NativeProfile: "work"}, "native_profile"},
+		{Settings{Harness: "opencode", Effort: "low"}, "effort"},
+	} {
+		if _, err := Command(tt.settings, root, ""); err == nil || !strings.Contains(err.Error(), tt.message) {
+			t.Errorf("Command(%+v) error = %v; want %q", tt.settings, err, tt.message)
+		}
+	}
+}
+
+func TestUnavailableHarness(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if _, err := Command(Settings{Harness: "claude"}, dir, ""); err == nil {
+		t.Fatal("missing harness accepted")
+	}
+}
