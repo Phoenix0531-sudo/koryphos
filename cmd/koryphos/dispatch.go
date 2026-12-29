@@ -22,7 +22,7 @@ type terminalAPI struct {
 	send    func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
 	now     func() time.Time
 	sleep   func(time.Duration)
-	read    func(transport.Terminal, bool) (string, error)
+	read    func(transport.Terminal) (string, error)
 }
 
 var systemTerminal = terminalAPI{
@@ -548,7 +548,7 @@ func (c cli) inspect(runID, taskID string) (any, error) {
 	if inspectErr != nil {
 		return nil, inspectErr
 	}
-	screen, err := c.terminal.read(observed, record.Dispatch == pending)
+	screen, err := c.terminal.read(observed)
 	return struct {
 		Task   *runs.Task `json:"task"`
 		Screen string     `json:"screen"`

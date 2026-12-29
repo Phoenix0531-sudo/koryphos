@@ -100,7 +100,7 @@ func TestStartReportReview(t *testing.T) {
 		}
 		return observed, nil
 	}
-	f.terminal.read = func(transport.Terminal, bool) (string, error) { return "MANAGER: DONE", nil }
+	f.terminal.read = func(transport.Terminal) (string, error) { return "MANAGER: DONE", nil }
 	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief,
 		"-model", "invocation-model", "-worker-model", "worker-model", "-skill", "engentic-engineer", "-workflow", "engineer")
 	mustInvoke(t, f.terminal, "worker", "inspect", "run", "task")
@@ -635,6 +635,22 @@ func TestWaitShowsStructuredQueryFailure(t *testing.T) {
 	}
 }
 
+func TestInspectMakesOneObservation(t *testing.T) {
+	f := fixture(t, 1)
+	file := cmuxSendFixture(t, f, 0)
+	mustInvoke(t, systemTerminal, "worker", "start", "run", "task", "-brief", f.brief)
+
+	code, stdout, stderr := invoke(systemTerminal, "worker", "inspect", "run", "task")
+	var result struct{ Screen string }
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(stdout), &result) != nil || result.Screen != "visible worker screen" {
+		t.Fatalf("inspect = (%d, %q, %q)", code, stdout, stderr)
+	}
+	checks, err := os.ReadFile(file + ".name.status")
+	if err != nil || string(checks) != "xx" {
+		t.Fatalf("want one status query per start and inspect, got %q (%v)", checks, err)
+	}
+}
+
 func cmuxSendFixture(t *testing.T, f testFixture, sendCode int) string {
 	t.Helper()
 	file := filepath.Join(filepath.Dir(f.brief), "cmux-fixture")
@@ -672,6 +688,7 @@ case "$2 $3" in
 				printf '{"id":"term_fixture","tab_id":"tab_fixture","running":true}\n'
 				;;
 			status)
+				printf x >> "$KORY_CLI_TEST_NAME.status"
 				if [ "$KORY_CLI_TEST_STATUS_FAILURE" = 1 ]; then
 					printf '%s\n' '{"code":"socket.unavailable","message":"connection\nrefused"}'
 					exit 1
@@ -681,6 +698,10 @@ case "$2 $3" in
 				else
 					printf '[{"app":"codex","state":"idle","updated_seq":"1"}]\n'
 				fi
+				;;
+			screen)
+				[ "$5" = read ] || exit 2
+				printf '%s\n' '{"text":"visible worker screen"}'
 				;;
 			send)
 				/bin/cat >> "$KORY_CLI_TEST_SUBMISSION"

@@ -306,14 +306,13 @@ func TestInspectPendingAgentRegistration(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useFake(t, show(true, "running", ""), list(tc.row),
-				show(true, "running", ""), list(tc.row),
 				fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: `{"text":"Starting"}`},
 				show(true, "running", ""), list(tc.row))
 			got, err := Inspect(worker(), true)
 			if err != nil || got.Status != "starting" {
 				t.Fatalf("Inspect pending = %+v, %v", got, err)
 			}
-			if screen, err := Read(got, true); err != nil || screen != "Starting" {
+			if screen, err := Read(got); err != nil || screen != "Starting" {
 				t.Fatalf("Read pending = %q, %v", screen, err)
 			}
 			if got, err := Inspect(worker(), false); !errors.Is(err, ErrIdentity) {
@@ -348,9 +347,8 @@ func TestInspectRetainsExitZero(t *testing.T) {
 }
 
 func TestReadRejectsMissingText(t *testing.T) {
-	useFake(t, show(true, "running", ""), list(listRow("idle")), status("[]"),
-		fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: "{}"})
-	if _, err := Read(worker(), false); err == nil {
+	useFake(t, fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: "{}"})
+	if _, err := Read(worker()); err == nil || !strings.Contains(err.Error(), "no text field") {
 		t.Fatal("Read accepted a response without screen text")
 	}
 }

@@ -397,14 +397,12 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	return t, nil
 }
 
-// Read returns the screen text of a verified terminal, including a retained
-// screen for a worker that is blocked or has exited.
-func Read(t Terminal, pending bool) (string, error) {
-	c, err := nightly()
-	if err != nil {
+// Read returns the screen text using the caller's verified terminal identity.
+func Read(t Terminal) (string, error) {
+	if err := t.validate(); err != nil {
 		return "", err
 	}
-	t, err = c.inspect(t, pending)
+	c, err := nightly()
 	if err != nil {
 		return "", err
 	}
