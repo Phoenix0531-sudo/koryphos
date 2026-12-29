@@ -48,6 +48,8 @@ type Task struct {
 	UpdatedAt   time.Time       `json:"updated_at"`
 	StaleFrom   string          `json:"stale_from,omitempty"`
 	StaleReason string          `json:"stale_reason,omitempty"`
+
+	Attempts map[int]AttemptRecord `json:"attempts,omitempty"`
 }
 
 // Reservation describes one worker start. A zero limit uses the run's limit.
@@ -160,17 +162,21 @@ func (task *Task) holdsSlot() bool {
 }
 
 func writeBrief(dir, id, brief string) (string, error) {
+	return publishPrivateFile(dir, id+"-*.brief", brief)
+}
+
+func publishPrivateFile(dir, pattern, content string) (string, error) {
 	if err := checkRunDir(dir); err != nil {
 		return "", err
 	}
-	// A stopped or rejected update may leave an unreferenced brief. A later
-	// reservation gets a fresh filename and cannot overwrite committed data.
-	file, err := os.CreateTemp(dir, id+"-*.brief")
+	// An interrupted update can leave an unreferenced file. A fresh filename
+	// keeps a later update from overwriting data in the committed ledger.
+	file, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return "", err
 	}
 	path := file.Name()
-	_, err = file.WriteString(brief)
+	_, err = file.WriteString(content)
 	if err := finishFile(file, err); err != nil {
 		os.Remove(path)
 		return "", err

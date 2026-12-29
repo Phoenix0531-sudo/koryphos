@@ -221,7 +221,13 @@ func recordSubmission(runID string, claimed *runs.Task, record terminalRecord) (
 		if err != nil {
 			return err
 		}
-		if task.State == "retired" || current.Dispatch != sending || task.Attempt != claimed.Attempt || !sameTerminal(record.Terminal, current.Terminal) {
+		if task.State == "retired" || task.Attempt != claimed.Attempt || !sameTerminal(record.Terminal, current.Terminal) {
+			return errors.New("worker dispatch record changed during submission")
+		}
+		if current.Dispatch == submitted && record.Dispatch != pending {
+			return nil // The answer arrived first and recorded the delivery.
+		}
+		if current.Dispatch != sending {
 			return errors.New("worker dispatch record changed during submission")
 		}
 		// An observation made while send was in flight may already include the turn.
@@ -229,7 +235,7 @@ func recordSubmission(runID string, claimed *runs.Task, record terminalRecord) (
 		if record.Dispatch == sending && record.Status != "exited" {
 			record.Status = "unknown"
 		}
-		observeTurn(&record, current)
+		observeTurn(&record, current, false)
 		applyObservation(task, &record, nil)
 		return storeTerminal(task, record)
 	})
@@ -253,7 +259,7 @@ func sameJSON(a, b json.RawMessage) bool {
 	return json.Compact(&left, a) == nil && json.Compact(&right, b) == nil && bytes.Equal(left.Bytes(), right.Bytes())
 }
 
-func withObservation(record terminalRecord, observed transport.Terminal, err error) terminalRecord {
+func withObservation(task *runs.Task, record terminalRecord, observed transport.Terminal, err error) terminalRecord {
 	switch {
 	case record.Status == "exited":
 		// A later lookup cannot undo an exit verified for this identity.
@@ -264,7 +270,7 @@ func withObservation(record terminalRecord, observed transport.Terminal, err err
 	}
 	previous := record
 	record.Terminal = observed
-	observeTurn(&record, previous)
+	observeTurn(&record, previous, task.Attempts[task.Attempt].Response != nil)
 	return record
 }
 
@@ -273,7 +279,11 @@ func turnOver(turn string) bool {
 }
 
 // observeTurn is where evidence of completion is evaluated for the current attempt.
-func observeTurn(record *terminalRecord, previous terminalRecord) {
+func observeTurn(record *terminalRecord, previous terminalRecord, hasResponse bool) {
+	if previous.Turn == finished && hasResponse && record.State == "idle" && record.Status == "idle" {
+		record.Turn = finished
+		return
+	}
 	switch record.Dispatch {
 	case pending, sending:
 		record.Turn = notStarted
@@ -342,7 +352,7 @@ func recordObservation(runID string, previous *runs.Task, record terminalRecord,
 	if record.Status == "exited" {
 		observationErr = nil
 	}
-	record = withObservation(record, observed, observationErr)
+	record = withObservation(previous, record, observed, observationErr)
 	return updateTask(runID, previous.ID, func(task *runs.Task) error {
 		if !sameSnapshot(task, previous) {
 			return errObservationConflict
@@ -513,7 +523,7 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 		}
 
 		if inspectErr == nil || failures >= 3 || errors.Is(inspectErr, transport.ErrIdentity) {
-			next := withObservation(record, observed, inspectErr)
+			next := withObservation(task, record, observed, inspectErr)
 			state, reason := observationOutcome(next, inspectErr)
 			if needsAttention(state, next) || (brief == nil && next.Dispatch == submitted && next.Turn == finished) {
 				saved, err := recordObservation(runID, task, record, observed, inspectErr, reason)
@@ -549,7 +559,7 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 				reason = "brief is pending after the readiness deadline. Run worker send to try again"
 			case record.Dispatch == pending:
 				reason = "wait deadline passed with the brief pending. Run worker send when ready"
-			case withObservation(record, latest, nil).Turn == notStarted:
+			case withObservation(task, record, latest, nil).Turn == notStarted:
 				reason = "wait deadline passed with turn not_started. The brief may be in the input box. Run worker inspect and do not send it again"
 			}
 			saved, err := recordObservation(runID, task, record, latest, nil, reason)

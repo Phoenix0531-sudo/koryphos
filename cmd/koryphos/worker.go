@@ -87,15 +87,27 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 			return nil, err
 		}
 		return c.inspect(runID, taskID)
+	case "result":
+		return c.workerResult(runID, taskID, args)
 	case "report":
 		file := set.String("file", "", "report file")
 		confirmStopped := set.Bool("confirm-stopped", false, "verify terminal exit before reporting")
 		if err := parse(set, args); err != nil {
 			return nil, err
 		}
-		report, err := readInput("file", *file)
-		if err != nil {
-			return nil, err
+		var report string
+		var fileProvided bool
+		set.Visit(func(f *flag.Flag) {
+			if f.Name == "file" {
+				fileProvided = true
+			}
+		})
+		if fileProvided {
+			var err error
+			report, err = readInput("file", *file)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return c.report(runID, taskID, report, *confirmStopped)
 	case "retire":
@@ -136,6 +148,18 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 	if task.Attempt+1 != next || (task.State != "active" && task.State != "blocked" && task.State != "uncertain") {
 		return nil, errors.New("expected next attempt on a live task")
 	}
+	for attempt := 1; attempt <= task.Attempt; attempt++ {
+		if attempt < task.Attempt && task.Attempts[attempt].Brief == "" {
+			continue // Older versions did not record it.
+		}
+		earlier, err := attemptBrief(task, attempt)
+		if err != nil {
+			return nil, fmt.Errorf("cannot rule out a repeated brief: %w. Use worker retire and start a replacement", err)
+		}
+		if earlier == strings.TrimSpace(brief) {
+			return nil, fmt.Errorf("brief is identical to the brief of attempt %d. Use worker wait to check that attempt, or say in the new brief why the work continues", attempt)
+		}
+	}
 	record, err := recordedTerminal(task)
 	if err != nil || record.Dispatch != submitted {
 		if task.State == "uncertain" || task.State == "blocked" {
@@ -147,7 +171,7 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 		return nil, errors.New("verify the previous submission before a follow-up")
 	}
 	observed, inspectErr := c.observe(record)
-	currentRecord := withObservation(record, observed, inspectErr)
+	currentRecord := withObservation(task, record, observed, inspectErr)
 	if inspectErr != nil || currentRecord.Status != "idle" || !turnOver(currentRecord.Turn) {
 		saved, err := recordObservation(runID, task, record, observed, inspectErr, "")
 		if err != nil {
@@ -163,9 +187,13 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 		if current == nil || !sameSnapshot(current, task) {
 			return errors.New("worker changed while verifying follow-up eligibility")
 		}
+		attempt, previousBrief := current.Attempt, current.Brief
 		if err := run.FollowUp(current, brief, overBudget); err != nil {
 			return err
 		}
+		history := current.Attempts[attempt]
+		history.Brief = previousBrief
+		current.SaveAttempt(attempt, history)
 		currentRecord.Dispatch, currentRecord.Turn = pending, notStarted
 		currentRecord.BaselineState, currentRecord.BaselineSequence = "", ""
 		applyObservation(current, &currentRecord, nil)
@@ -182,42 +210,55 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 	if err != nil {
 		return nil, err
 	}
-	record, err := recordedTerminal(previous)
-	if err != nil {
-		return nil, err
+	record, checkErr := c.reportTerminal(previous, confirmStopped)
+	if checkErr != nil {
+		// A receipt may finish the turn while the terminal is being queried.
+		current, err := loadTask(runID, taskID)
+		if err != nil {
+			return nil, err
+		}
+		if current.Attempt != previous.Attempt || sameSnapshot(current, previous) ||
+			current.Attempts[current.Attempt].Response == nil {
+			return nil, checkErr
+		}
+		previous = current
+		record, checkErr = c.reportTerminal(previous, confirmStopped)
+		if checkErr != nil {
+			return nil, checkErr
+		}
 	}
-	var inspectErr error
-	if record.Status != "exited" {
-		var observed transport.Terminal
-		observed, inspectErr = c.observe(record)
-		record = withObservation(record, observed, inspectErr)
-	}
-	switch {
-	case confirmStopped:
-		if inspectErr != nil {
-			return nil, inspectErr
+	if report == "" {
+		current, err := c.awaitResponse(runID, previous, record)
+		if err != nil {
+			return nil, err
 		}
-		if record.Status != "exited" {
-			return nil, errors.New("recorded terminal has not exited")
+		if !sameSnapshot(current, previous) {
+			record, err = c.reportTerminal(current, confirmStopped)
+			if err != nil {
+				return nil, err
+			}
+			previous = current
 		}
-		record.Dispatch = stopped
-	case record.Status == "exited" || errors.Is(inspectErr, transport.ErrTerminalMissing):
-		if record.Turn != finished {
-			return nil, errors.New("terminal closed without a finished turn. Use worker retire, or after a verified exit check the work and report with -confirm-stopped")
-		}
-	case inspectErr != nil:
-		return nil, inspectErr
-	case record.Dispatch == sending:
-		return nil, errors.New("brief submission is unconfirmed")
-	case record.Dispatch != submitted:
-		return nil, errors.New("report requires a submitted brief")
-	case record.Status != "idle" || !turnOver(record.Turn):
-		return nil, fmt.Errorf("cannot report task %q while terminal is %s and turn is %s", taskID, record.Status, record.Turn)
 	}
 
-	return updateTask(runID, taskID, func(task *runs.Task) error {
-		if !sameSnapshot(task, previous) {
+	run, err := runs.Update(runID, func(run *runs.Run) error {
+		task := run.Tasks[taskID]
+		if task == nil || !sameSnapshot(task, previous) {
 			return errors.New("worker changed while verifying report eligibility")
+		}
+		if report == "" {
+			response := task.Attempts[task.Attempt].Response
+			if response == nil {
+				return missingResponse(task, task.Attempt)
+			}
+			text, err := run.ResponseText(*response)
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(text) == "" {
+				return errors.New("stored response has no report content")
+			}
+			report = text
 		}
 		if err := storeTerminal(task, record); err != nil {
 			return err
@@ -235,6 +276,48 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 			return fmt.Errorf("cannot report task %q in state %s", taskID, task.State)
 		}
 	})
+	if err != nil {
+		return nil, err
+	}
+	return run.Tasks[taskID], nil
+}
+
+func (c cli) reportTerminal(previous *runs.Task, confirmStopped bool) (terminalRecord, error) {
+	record, err := recordedTerminal(previous)
+	if err != nil {
+		return record, err
+	}
+	var inspectErr error
+	if record.Status != "exited" {
+		var observed transport.Terminal
+		observed, inspectErr = c.observe(record)
+		record = withObservation(previous, record, observed, inspectErr)
+	}
+	switch {
+	case confirmStopped:
+		if inspectErr != nil {
+			return record, inspectErr
+		}
+		if record.Status != "exited" {
+			return record, errors.New("recorded terminal has not exited")
+		}
+		if record.Dispatch != submitted { // A late answer to a submitted brief is still welcome.
+			record.Dispatch = stopped
+		}
+	case record.Status == "exited" || errors.Is(inspectErr, transport.ErrTerminalMissing):
+		if record.Turn != finished {
+			return record, errors.New("terminal closed without a finished turn. Use worker retire, or after a verified exit check the work and report with -confirm-stopped")
+		}
+	case inspectErr != nil:
+		return record, inspectErr
+	case record.Dispatch == sending:
+		return record, errors.New("brief submission is unconfirmed")
+	case record.Dispatch != submitted:
+		return record, errors.New("report requires a submitted brief")
+	case record.Status != "idle" || !turnOver(record.Turn):
+		return record, fmt.Errorf("cannot report task %q while terminal is %s and turn is %s", previous.ID, record.Status, record.Turn)
+	}
+	return record, nil
 }
 
 func (c cli) start(runID, taskID string, args []string) (any, error) {
@@ -302,7 +385,14 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if settings.Mode == "exec" {
 		return nil, errors.New("exec mode is unavailable in v0.1.0")
 	}
-	argv, err := profile.Command(settings, worktree, "")
+	var receiver []string
+	if !*dryRun && settings.Harness != "opencode" {
+		receiver, err = turnReceiver(runID, taskID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	argv, err := profile.Command(settings, worktree, "", receiver...)
 	if err != nil {
 		return nil, err
 	}

@@ -34,7 +34,7 @@ func TestWorkerReviewRounds(t *testing.T) {
 				return append([]string{"worker", "start", "run", task, "-brief", f.brief, "-sandbox", "read-only", "-concurrency", "6"}, options...)
 			}
 			send := func(task string, attempt int) []string {
-				return []string{"worker", "send", "run", task, "-brief", f.brief, "-next", strconv.Itoa(attempt)}
+				return []string{"worker", "send", "run", task, "-brief", nextBrief(t, f.brief, attempt), "-next", strconv.Itoa(attempt)}
 			}
 			mustInvoke(t, f.terminal, start("implementation")...)
 			for i, attempts := range sizes {

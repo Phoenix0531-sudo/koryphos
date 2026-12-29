@@ -86,7 +86,7 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (bool, err
 		return false, fmt.Errorf("cannot verify terminal for retirement: %w", inspectErr)
 	}
 
-	next := withObservation(record, observed, nil)
+	next := withObservation(task, record, observed, nil)
 	switch {
 	case next.Status == "working":
 		return false, errors.New("worker is still working")

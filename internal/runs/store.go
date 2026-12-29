@@ -27,9 +27,6 @@ func checkName(name string) error {
 
 // Dir returns the absolute path for a run without creating it.
 func Dir(id string) (string, error) {
-	if err := checkName(id); err != nil {
-		return "", err
-	}
 	stateHome := os.Getenv("XDG_STATE_HOME")
 	if stateHome == "" {
 		home, err := os.UserHomeDir()
@@ -37,6 +34,13 @@ func Dir(id string) (string, error) {
 			return "", err
 		}
 		stateHome = filepath.Join(home, ".local", "state")
+	}
+	return runDir(stateHome, id)
+}
+
+func runDir(stateHome, id string) (string, error) {
+	if err := checkName(id); err != nil {
+		return "", err
 	}
 	if !filepath.IsAbs(stateHome) {
 		return "", fmt.Errorf("state home must be absolute: %q", stateHome)
@@ -123,21 +127,25 @@ func UpdateWithStateLock(id string, change func(*Run) error) (*Run, error) {
 }
 
 func update(id string, change func(*Run) error, rename func(string, string) error) (*Run, error) {
-	if change == nil {
-		return nil, fmt.Errorf("run update requires a callback")
-	}
 	dir, err := Dir(id)
 	if err != nil {
 		return nil, err
 	}
+	return updateDir(id, dir, change, rename)
+}
+
+func updateDir(id, dir string, change func(*Run) error, rename func(string, string) error) (*Run, error) {
+	if change == nil {
+		return nil, fmt.Errorf("run update requires a callback")
+	}
 	if err := checkRunDir(dir); err != nil {
 		return nil, err
 	}
-	lock, err := lockRun(dir)
+	held, err := lockRun(dir)
 	if err != nil {
 		return nil, err
 	}
-	defer lock.Close()
+	defer held.Close()
 
 	r, err := readRun(dir, id)
 	if err != nil {
