@@ -100,7 +100,7 @@ func TestStartReportReview(t *testing.T) {
 		}
 		return observed, nil
 	}
-	f.terminal.read = func(transport.Terminal, bool) (string, error) { return "MANAGER: DONE", nil }
+	f.terminal.read = func(transport.Terminal) (string, error) { return "MANAGER: DONE", nil }
 	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief,
 		"-model", "invocation-model", "-worker-model", "worker-model", "-skill", "engentic-engineer", "-workflow", "engineer")
 	mustInvoke(t, f.terminal, "worker", "inspect", "run", "task")
@@ -273,14 +273,14 @@ func checkConcurrentSend(t *testing.T, timeout bool) {
 
 func TestResumeInterruptedLaunch(t *testing.T) {
 	f := fixture(t, 3)
-	_, err := runs.Update("run", func(run *runs.Run) error {
-		return run.Reserve("crashed", f.repo, "brief", nil, json.RawMessage("{}"))
+	_, err := runs.Reserve("run", runs.Reservation{
+		ID: "crashed", Tree: f.repo, Brief: "brief", Config: json.RawMessage("{}"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustInvoke(t, f.terminal, "resume", "run")
-	if task := mustTask(t, "crashed"); task.State != "uncertain" || task.Blocker == "" {
+	if task := mustTask(t, "crashed"); task.State != "uncertain" || !strings.Contains(task.Blocker, "separate worktree") {
 		t.Fatalf("unrecorded launch was not recovered: %+v", task)
 	}
 }
@@ -398,6 +398,8 @@ func TestResumeDoesNotReopenFailedWorker(t *testing.T) {
 		return observed, nil
 	}
 	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
+	f.terminal.inspect = doneTerminal
+	mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
 	f.terminal.inspect = func(observed transport.Terminal, _ bool) (transport.Terminal, error) {
 		code := 7
 		observed.Status, observed.Exit = "exited", &code
@@ -562,6 +564,12 @@ func TestCmuxCommandFixture(t *testing.T) {
 		mustInvoke(t, systemTerminal, "resume", "run")
 		task := mustTask(t, "task")
 		record, err := recordedTerminal(task)
+		if !strings.Contains(task.Blocker, "report with -confirm-stopped") {
+			t.Errorf("preflight exit blocker does not tell how to report: %q", task.Blocker)
+		}
+		if code, _, stderr := invoke(systemTerminal, "worker", "report", "run", "task", "-file", f.brief); code != 1 || !strings.Contains(stderr, "-confirm-stopped") {
+			t.Errorf("plain report for preflight exit = (%d, %q)", code, stderr)
+		}
 		if err != nil || task.State != "failed" || record.Dispatch != stopped ||
 			record.Status != "exited" || record.Exit == nil || *record.Exit != 7 {
 			t.Errorf("resume lost preflight exit: %+v (%v)", record, err)
@@ -574,7 +582,10 @@ func TestCmuxCommandFixture(t *testing.T) {
 			t.Errorf("preflight exit kept the slot: (%d, %q)", code, stderr)
 		}
 		mustInvoke(t, systemTerminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
-		mustInvoke(t, systemTerminal, "worker", "report", "run", "task", "-file", f.brief)
+		record, err = recordedTerminal(mustTask(t, "task"))
+		if err != nil || record.Turn != notStarted {
+			t.Errorf("confirming a preflight exit changed the turn: %+v (%v)", record, err)
+		}
 	})
 }
 
@@ -611,6 +622,37 @@ func TestWaitExitWithoutAgentRow(t *testing.T) {
 	}
 }
 
+func TestWaitShowsStructuredQueryFailure(t *testing.T) {
+	f := fixture(t, 1)
+	cmuxSendFixture(t, f, 0)
+	terminal := systemTerminal
+	mustInvoke(t, terminal, "worker", "start", "run", "task", "-brief", f.brief)
+
+	clock := &fakeClock{}
+	clock.install(&terminal)
+	t.Setenv("KORY_CLI_TEST_STATUS_FAILURE", "1")
+	checkWorkerResult(t, terminal, 3, "task", "socket.unavailable: connection refused", "worker", "wait", "run", "task", "-timeout", "10m")
+	if elapsed := clock.time.Sub(time.Time{}); elapsed != 2*time.Second {
+		t.Fatalf("query failures returned after %v, want two poll intervals", elapsed)
+	}
+}
+
+func TestInspectMakesOneObservation(t *testing.T) {
+	f := fixture(t, 1)
+	file := cmuxSendFixture(t, f, 0)
+	mustInvoke(t, systemTerminal, "worker", "start", "run", "task", "-brief", f.brief)
+
+	code, stdout, stderr := invoke(systemTerminal, "worker", "inspect", "run", "task")
+	var result struct{ Screen string }
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(stdout), &result) != nil || result.Screen != "visible worker screen" {
+		t.Fatalf("inspect = (%d, %q, %q)", code, stdout, stderr)
+	}
+	checks, err := os.ReadFile(file + ".name.status")
+	if err != nil || string(checks) != "xx" {
+		t.Fatalf("want one status query per start and inspect, got %q (%v)", checks, err)
+	}
+}
+
 func cmuxSendFixture(t *testing.T, f testFixture, sendCode int) string {
 	t.Helper()
 	file := filepath.Join(filepath.Dir(f.brief), "cmux-fixture")
@@ -637,6 +679,10 @@ case "$2 $3" in
 	'terminal term_fixture')
 		case "$4" in
 			show)
+                if [ "$KORY_CLI_TEST_EXIT_WHEN" = closed ]; then
+                    printf '{"id":"term_fixture","running":true,"lifecycle":"running","tab_id":null,"tab_ids":[]}\n'
+                    exit 0
+                fi
 				if [ "$KORY_CLI_TEST_EXIT_WHEN" = before ]; then
 					printf '{"id":"term_fixture","tab_id":"tab_fixture","running":false,"lifecycle":"exited","exit":{"outcome":{"code":7,"kind":"exit"}}}\n'
 					exit 0
@@ -648,11 +694,20 @@ case "$2 $3" in
 				printf '{"id":"term_fixture","tab_id":"tab_fixture","running":true}\n'
 				;;
 			status)
+				printf x >> "$KORY_CLI_TEST_NAME.status"
+				if [ "$KORY_CLI_TEST_STATUS_FAILURE" = 1 ]; then
+					printf '%s\n' '{"code":"socket.unavailable","message":"connection\nrefused"}'
+					exit 1
+				fi
 				if [ -f "$KORY_CLI_TEST_SUBMISSION" ]; then
 					printf '[{"app":"codex","state":"working","updated_seq":"2"}]\n'
 				else
 					printf '[{"app":"codex","state":"idle","updated_seq":"1"}]\n'
 				fi
+				;;
+			screen)
+				[ "$5" = read ] || exit 2
+				printf '%s\n' '{"text":"visible worker screen"}'
 				;;
 			send)
 				/bin/cat >> "$KORY_CLI_TEST_SUBMISSION"
@@ -677,6 +732,7 @@ esac
 	t.Setenv("KORY_CLI_TEST_SUBMISSION", file+".brief")
 	t.Setenv("KORY_CLI_TEST_EXIT", strconv.Itoa(sendCode))
 	t.Setenv("KORY_CLI_TEST_EXIT_WHEN", "")
+	t.Setenv("KORY_CLI_TEST_STATUS_FAILURE", "")
 	return file
 }
 

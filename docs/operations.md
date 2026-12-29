@@ -14,18 +14,22 @@ No project command strings or arbitrary environment assignments are supported. R
 
 The Go CLI resolves TOML, builds argv and invokes the Nightly CLI directly. There is no daemon. The manager owns the queue, isolated branches, shared-resource leases, worktree setup and review decisions. Use [the runbook](../cmd/koryphos/skill/references/runbook.md) for a dependency example. Use a separate worktree for each concurrent writer. Koryphos checks Git identity and the reviewed parent SHA. The manager verifies the parent changes are present in the child base.
 
+Worktree reservations cover all runs in the state directory. A writer needs the worktree to itself. Codex workers with sandbox `read-only` and Claude workers in `plan` mode can share a worktree with each other. Koryphos uses the configured sandbox to decide access. It cannot detect files written by worker tools outside Git's view.
+
+Use `worker start -replaces TASK` to record a handoff from a task in the current run, or `-replaces RUN/TASK` to name another run in the same repository. The predecessor must have released its slot. The ledger records the predecessor worktree's HEAD and all changed and untracked paths, including both names of a rename.
+
 Each run lives in `$XDG_STATE_HOME/koryphos/ID` or `~/.local/state/koryphos/ID`. Keep this private local directory outside the checkout. The ledger stores the canonical common Git directory, task metadata, resolved settings, brief paths, terminal identity, report and reviewed commit. Writers take a per-run file lock, sync a temporary snapshot and replace `run.json` atomically. A crash can leave private orphan files. Keep them until reconciliation. Do not edit the ledger by hand.
 
-`status` loads a snapshot. `resume` checks Git and cmux and never launches or sends. A launch reservation precedes process creation. The terminal must be recorded before submission. A crash between an external operation and its receipt leaves uncertainty. Match workspace, pane, tab, terminal, name, harness and checkout before continuing. A missing terminal cannot prove the work stopped. Check for moved tabs, changed repository identity and socket access. Never replay an uncertain submission. Verify artifacts manually and use an explicit report to record the result. If no identity was saved, locate the worker manually and isolate any replacement in a new run after confirming the old work stopped.
+`status` loads a snapshot. `resume` checks Git and cmux and never launches or sends. A launch reservation precedes process creation. The terminal must be recorded before submission. A crash between an external operation and its receipt leaves uncertainty. Match workspace, pane, tab, terminal, name, harness and checkout before continuing. A missing terminal cannot prove the work stopped. Check for moved tabs, changed repository identity and socket access. Never replay an uncertain submission. Verify artifacts manually and use an explicit report to record the result. If no identity was saved, locate the worker manually. Use a separate worktree for any replacement while the old reservation still holds its tree, even across runs.
 
 | Exit code | Meaning | Safe next step |
 | --- | --- | --- |
 | 0 | Command completed. For `wait`, the turn is `finished`. | Inspect or verify the result before reporting. |
 | 1 | Command error. | Check the diagnostic and correct the error. |
 | 3 | Worker is `blocked`, `failed` or `uncertain`, or the turn is `error` or `ended`. | Resolve a named dialog manually. Otherwise inspect the worker and verify its work. |
-| 124 | Deadline passed with a pending brief or a turn still in progress. | Run `worker send` for a pending brief or `worker wait` to keep checking a submitted turn. |
+| 124 | Deadline passed with a pending brief or a submitted turn still `not_started` or `running`. | Run `worker send` for a pending brief. If a submitted turn is `not_started`, check the input box with `worker inspect` and do not resend. Run `worker wait` to keep checking a running turn. |
 
-Exit codes 3 and 124 print the task as JSON. The stderr diagnostic and the ledger blocker give the same reason and next action. Start and send check readiness for up to 60 seconds and return after delivery. A live harness without a root record or dialog is `starting`. It is `idle` when its prompt accepts input, `working` while it processes, `blocked` at a dialog, and `exited` when its process has ended. `unknown` means the state could not be verified.
+Exit codes 3 and 124 print the task as JSON. The stderr diagnostic and the ledger blocker give the same reason and next action. Start and send check readiness for up to 60 seconds and return after delivery. Only the pre-typing refusal `agent.waiting_for_input` permits a retry. If cmux reports `send.not_submitted`, the brief may still be in the input box. Inspect the terminal and do not send the brief again. A live harness without a root record or dialog is `starting`. It is `idle` when its prompt accepts input, `working` while it processes, `blocked` at a dialog, and `exited` when its process has ended. `unknown` means the state could not be verified.
 
 A turn is `not_started` at the send baseline or after a typing acknowledgement alone, `running` while it works or asks for input, and `finished` on a later `done` record or a completion receipt for the current attempt. `error` means the harness reported a failure. `ended` means it stopped without verified completion. Inspect before reporting or sending a follow-up. Keep the raw screen text from `worker inspect` private.
 
@@ -46,7 +50,9 @@ Secondary harness control depends on Nightly recognizing the selected harness an
 
 ## Confirming interrupted work
 
-Run `worker wait RUN TASK` before reporting a long job. A send receipt confirms delivery. Use the turn to check progress. If dispatch remains `sending` after an interrupted command, do not assume an idle prompt proves submission. Preserve the output and resolve the worker manually. For an unconfirmed submission, `worker report RUN TASK -file FILE -confirm-stopped` requires verified terminal exit. If identity cannot be verified, keep the reservation and use a separate run only after human reconciliation.
+Run `worker wait RUN TASK` before reporting a long job. A finished turn recorded in the ledger can be reported after the terminal closes. Use `worker retire RUN TASK -reason TEXT` when the terminal closes before the turn finishes.
+
+Retirement frees the slot and worktree after a verified exit, when the recorded process is gone, or at a verified prompt or startup dialog with no running turn. An unconfirmed submission can still start from a live prompt, so first verify the worker stopped. If the terminal is missing and there is no recorded process identity, or no terminal was recorded, verify the worker stopped and pass `-confirm-stopped` to record your confirmation. A worker process may stay alive after its tab closes. Koryphos leaves terminals and processes running and tracks only the recorded process.
 
 `worker result RUN TASK [-attempt N]` reads the stored final response, including after the terminal closes. `worker report RUN TASK` uses the current attempt's response when no `-file` is given. Response files are private and live in the run directory.
 

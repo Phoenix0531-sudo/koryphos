@@ -137,6 +137,11 @@ func updateWithLock(id string, change func(*Run) error, rename func(string, stri
 		snapshot.Deps = slices.Clone(task.Deps)
 		snapshot.Config = slices.Clone(task.Config)
 		snapshot.Terminal = slices.Clone(task.Terminal)
+		if task.Handoff != nil {
+			handoff := *task.Handoff
+			handoff.Paths = slices.Clone(handoff.Paths)
+			snapshot.Handoff = &handoff
+		}
 		before[id] = snapshot
 	}
 	if err := change(r); err != nil {
@@ -173,7 +178,7 @@ func validateRun(r *Run, id string) error {
 			return fmt.Errorf("invalid task entry %q", id)
 		}
 		switch task.State {
-		case "reserved", "active", "uncertain", "blocked", "failed", "reported", "reviewed", "stale":
+		case "reserved", "active", "uncertain", "blocked", "failed", "reported", "reviewed", "stale", "retired":
 		default:
 			return fmt.Errorf("invalid state %q for task %q", task.State, id)
 		}
@@ -306,11 +311,19 @@ func openPrivate(path string, flags int) (*os.File, error) {
 }
 
 func lockRun(dir string) (*os.File, error) {
-	return lockRunFor(dir, 0)
+	return lockFile(filepath.Join(dir, "run.lock"))
+}
+
+func lockFile(path string) (*os.File, error) {
+	return lockFileFor(path, 0)
 }
 
 func lockRunFor(dir string, timeout time.Duration) (*os.File, error) {
-	file, err := openPrivate(filepath.Join(dir, "run.lock"), syscall.O_RDWR|syscall.O_CREAT)
+	return lockFileFor(filepath.Join(dir, "run.lock"), timeout)
+}
+
+func lockFileFor(path string, timeout time.Duration) (*os.File, error) {
+	file, err := openPrivate(path, syscall.O_RDWR|syscall.O_CREAT)
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +348,7 @@ func lockRunFor(dir string, timeout time.Duration) (*os.File, error) {
 		}
 		if err != nil {
 			file.Close()
-			return nil, fmt.Errorf("lock run %q: %w", dir, err)
+			return nil, fmt.Errorf("lock %q: %w", path, err)
 		}
 		return file, nil
 	}

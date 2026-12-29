@@ -101,6 +101,13 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 			}
 		}
 		return c.report(runID, taskID, report, *confirmStopped)
+	case "retire":
+		reason := set.String("reason", "", "reason for retiring the worker")
+		confirmStopped := set.Bool("confirm-stopped", false, "confirm the worker stopped when no identity can be verified")
+		if err := parse(set, args); err != nil {
+			return nil, err
+		}
+		return c.retire(runID, taskID, *reason, *confirmStopped)
 	case "review":
 		revision := set.String("revision", "", "reviewed Git revision")
 		if err := parse(set, args); err != nil {
@@ -186,49 +193,31 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 	if err != nil {
 		return nil, err
 	}
-	if confirmStopped {
-		if record.Status != "exited" {
-			observed, err := c.observe(record)
-			if err != nil {
-				return nil, err
-			}
-			if observed.Status != "exited" {
-				return nil, errors.New("recorded terminal has not exited")
-			}
-			record.Terminal = observed
+	var inspectErr error
+	if record.Status != "exited" {
+		var observed transport.Terminal
+		observed, inspectErr = c.observe(record)
+		if inspectErr == nil || errors.Is(inspectErr, transport.ErrTerminalMissing) {
+			record = withObservation(previous, record, observed, inspectErr)
 		}
+	}
+	switch {
+	case confirmStopped && record.Status == "exited":
 		record.Dispatch = stopped
-		evaluateTurn(previous, &record, record)
-	} else {
-		switch {
-		case record.Dispatch == sending:
-			return nil, errors.New("brief submission is unconfirmed; verify terminal exit with -confirm-stopped")
-		case record.Status == "exited" && (previous.State == "failed" || previous.State == "reported"):
-			// A saved, verified exit remains valid after the terminal disappears.
-			if record.Turn == notStarted || record.Turn == running {
-				return nil, fmt.Errorf("cannot report turn %s without -confirm-stopped", record.Turn)
-			}
-		case record.Dispatch == submitted:
-			observed, err := c.observe(record)
-			switch {
-			case err == nil:
-				record = withObservation(previous, record, observed, nil)
-			case errors.Is(err, transport.ErrTerminalMissing):
-				applyTurnResponse(previous, &record)
-				if record.Turn != finished {
-					return nil, err
-				}
-			default:
-				return nil, err
-			}
-			idle := record.Status == "idle" && turnOver(record.Turn)
-			closed := record.Turn == finished && (record.Status == "exited" || errors.Is(err, transport.ErrTerminalMissing))
-			if !idle && !closed {
-				return nil, fmt.Errorf("cannot report task %q while terminal is %s and turn is %s", taskID, record.Status, record.Turn)
-			}
-		default:
-			return nil, errors.New("report requires verified failure or an idle terminal with a submitted brief")
+	case confirmStopped && inspectErr == nil:
+		return nil, errors.New("recorded terminal has not exited")
+	case record.Status == "exited" || (!confirmStopped && errors.Is(inspectErr, transport.ErrTerminalMissing)):
+		if record.Turn != finished {
+			return nil, errors.New("terminal closed without a finished turn. Use worker retire, or after a verified exit check the work and report with -confirm-stopped")
 		}
+	case inspectErr != nil:
+		return nil, inspectErr
+	case record.Dispatch == sending:
+		return nil, errors.New("brief submission is unconfirmed")
+	case record.Dispatch != submitted:
+		return nil, errors.New("report requires a submitted brief")
+	case record.Status != "idle" || !turnOver(record.Turn):
+		return nil, fmt.Errorf("cannot report task %q while terminal is %s and turn is %s", taskID, record.Status, record.Turn)
 	}
 
 	run, err := runs.Update(runID, func(run *runs.Run) error {
@@ -253,7 +242,7 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		if err := storeTerminal(task, record); err != nil {
 			return err
 		}
-		if confirmStopped && task.State == "stale" {
+		if confirmStopped && record.Status == "exited" && task.State == "stale" {
 			applyObservation(task, &record, nil)
 			task.Report = report
 			return nil
@@ -278,6 +267,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	tree := set.String("tree", "", "worker Git worktree")
 	name := set.String("profile", "default", "profile name")
 	after := set.String("after", "", "comma-separated dependencies")
+	replaces := set.String("replaces", "", "predecessor task ID or RUN/TASK")
 	pane := set.String("pane", "current", "manager pane")
 	dryRun := set.Bool("dry-run", false, "validate without launching")
 	var invocation, worker profile.Settings
@@ -370,13 +360,14 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if _, err := refreshGit(runID); err != nil {
 		return nil, err
 	}
-	if _, err := runs.Update(runID, func(run *runs.Run) error {
-		return run.ReserveLimited(taskID, worktree, brief, deps, config, settings.Concurrency)
+	if _, err := runs.Reserve(runID, runs.Reservation{
+		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Config: config, Limit: settings.Concurrency,
+		Replaces: *replaces,
 	}); err != nil {
 		return nil, err
 	}
 	terminal, launchErr := c.terminal.start(workerName(runID, taskID), targetPane, settings.Placement, worktree, settings.Harness, argv)
-	task, err := recordLaunch(runID, taskID, terminal, launchErr)
+	task, err := c.recordLaunch(runID, taskID, terminal, launchErr)
 	if err != nil {
 		return nil, err
 	}

@@ -95,9 +95,16 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		if err != nil {
 			return err
 		}
-		return run.StoreResponse(task, runs.Response{
+		if err := run.StoreResponse(task, runs.Response{
 			Attempt: attempt, Session: session, Turn: turn, Terminal: record.ID,
-		}, *message)
+		}, *message); err != nil {
+			return err
+		}
+		if attempt == task.Attempt {
+			record.Turn = finished
+			return storeTerminal(task, record)
+		}
+		return nil
 	})
 }
 

@@ -290,9 +290,9 @@ func TestTurnMissingResponse(t *testing.T) {
 }
 
 func TestTurnLaunchStateHome(t *testing.T) {
-	f := fixture(t, 1)
 	for _, harness := range []string{"codex", "claude", "opencode"} {
 		t.Run(harness, func(t *testing.T) {
+			f := fixture(t, 1)
 			bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
 			if err := os.WriteFile(filepath.Join(bin, harness), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
 				t.Fatal(err)
@@ -325,4 +325,71 @@ func TestTurnLaunchStateHome(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStoredTurnObservations(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.read = func(transport.Terminal) (string, error) { return "", nil }
+	f.terminal.inspect = sample{state: "working", seq: "11"}.observe
+	mustInvoke(t, f.terminal, "worker", "inspect", "run", "task")
+	deliverTurn(t, codexPayload(t, "session", "one", "response", "secret prompt"))
+	assertStoredTurn(t, finished)
+
+	for _, test := range []struct {
+		observation sample
+		want        string
+	}{
+		{sample{state: "idle", seq: "10"}, finished},
+		{sample{state: "idle", seq: "20"}, finished},
+		{sample{state: "working", seq: "21"}, running},
+		{sample{state: "idle", seq: "22"}, ended},
+		{sample{status: "blocked", state: "blocked", seq: "23"}, running},
+		{sample{state: "error", seq: "24"}, turnError},
+	} {
+		f.terminal.inspect = test.observation.observe
+		mustInvoke(t, f.terminal, "worker", "inspect", "run", "task")
+		assertStoredTurn(t, test.want)
+	}
+}
+
+func assertStoredTurn(t *testing.T, want string) {
+	t.Helper()
+	task := mustTask(t, "task")
+	record, err := recordedTerminal(task)
+	if err != nil || record.Turn != want {
+		t.Fatalf("stored turn = %q, want %q (%v), blocker = %q", record.Turn, want, err, task.Blocker)
+	}
+}
+
+func TestReportAfterStoredTurnCloses(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.read = func(transport.Terminal) (string, error) { return "", nil }
+	f.terminal.inspect = sample{state: "working", seq: "11"}.observe
+	mustInvoke(t, f.terminal, "worker", "inspect", "run", "task")
+	deliverTurn(t, codexPayload(t, "session", "one", "response", "secret prompt"))
+	f.terminal.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+		return terminal, transport.ErrTerminalMissing
+	}
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+	if task := mustTask(t, "task"); task.State != "reported" || task.Report != "response" {
+		t.Fatalf("report = %+v", task)
+	}
+}
+
+func TestWaitReloadsStoredTurn(t *testing.T) {
+	f := submittedFixture(t)
+	checks := 0
+	f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+		checks++
+		// Publish after wait reads the snapshot, before it records the idle observation.
+		if checks == 1 {
+			deliverTurn(t, codexPayload(t, "session", "one", "response", "secret prompt"))
+		}
+		return sample{state: "idle", seq: "13"}.observe(terminal, pending)
+	}
+	mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+	if task := mustTask(t, "task"); checks != 2 || task.Blocker != "" {
+		t.Fatalf("wait inspected %d times, blocker = %q", checks, task.Blocker)
+	}
+	assertStoredTurn(t, finished)
 }

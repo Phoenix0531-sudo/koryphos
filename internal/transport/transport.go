@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -228,11 +229,12 @@ type agentRow struct {
 }
 
 type terminalRecord struct {
-	ID         string `json:"id"`
-	Tab        string `json:"tab_id"`
-	Running    *bool  `json:"running"`
-	Lifecycle  string `json:"lifecycle"`
-	ExitStatus *int   `json:"exit_status"`
+	ID         string   `json:"id"`
+	Tab        string   `json:"tab_id"`
+	Tabs       []string `json:"tab_ids"`
+	Running    *bool    `json:"running"`
+	Lifecycle  string   `json:"lifecycle"`
+	ExitStatus *int     `json:"exit_status"`
 	Exit       struct {
 		Outcome struct {
 			Code *int `json:"code"`
@@ -253,8 +255,8 @@ func Inspect(t Terminal, pending bool) (Terminal, error) {
 // ErrIdentity marks an identity failure that polling cannot safely retry.
 var ErrIdentity = errors.New("terminal identity could not be verified")
 
-// ErrTerminalMissing identifies a missing terminal record during lookup.
-var ErrTerminalMissing = errors.New("terminal record is missing")
+// ErrTerminalMissing means the terminal is missing or its tab has closed.
+var ErrTerminalMissing = errors.New("terminal not found")
 
 type programStatus struct {
 	App      string `json:"app"`
@@ -272,9 +274,17 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	}
 	var record terminalRecord
 	if err := c.readJSON(&record, "terminal", t.ID, "show"); err != nil {
+		var exit *exec.ExitError
+		if errors.Is(err, ErrIdentity) && errors.As(err, &exit) && exit.Exited() {
+			err = fmt.Errorf("%w: %w", ErrTerminalMissing, err)
+		}
 		return t, err
 	}
-	if record.ID != t.ID || record.Tab != t.Tab {
+	// cmux can retain the terminal record after closing its last tab.
+	if record.ID == t.ID && record.Tab == "" && record.Tabs != nil && len(record.Tabs) == 0 {
+		return t, fmt.Errorf("%w: %w: tab was closed for %q", ErrIdentity, ErrTerminalMissing, t.ID)
+	}
+	if record.ID != t.ID || (record.Tab != t.Tab && !slices.Contains(record.Tabs, t.Tab)) {
 		return t, fmt.Errorf("%w: mismatched cmux show record for %q", ErrIdentity, t.ID)
 	}
 	harness := first(t.Harness, "codex")
@@ -326,10 +336,14 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	if err := c.readJSON(&records, "terminal", t.ID, "status"); err != nil {
 		return t, err
 	}
+	app := harness
+	if harness == "claude" {
+		app = "claude-code"
+	}
 	t.Status = "starting"
 	var blocked, question string
 	for _, record := range records {
-		if record.App != harness {
+		if record.App != app {
 			continue
 		}
 		if record.State == "blocked" && blocked == "" {
@@ -387,7 +401,7 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	if runErr != nil {
 		var exit *exec.ExitError
 		if errors.As(runErr, &exit) && exit.ExitCode() > 0 && exit.ExitCode() != 124 && !receipt.Sent &&
-			(hasErrorCode(out, runErr, "agent.waiting_for_input") || hasErrorCode(out, runErr, "send.not_submitted")) {
+			hasErrorCode(out, runErr, "agent.waiting_for_input") {
 			return t, fmt.Errorf("%w: %w", ErrNotSent, runErr)
 		}
 		t.Status = "unknown"
@@ -400,14 +414,12 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	return t, nil
 }
 
-// Read returns the screen text of a verified terminal, including a retained
-// screen for a worker that is blocked or has exited.
-func Read(t Terminal, pending bool) (string, error) {
-	c, err := nightly()
-	if err != nil {
+// Read returns the screen text using the caller's verified terminal identity.
+func Read(t Terminal) (string, error) {
+	if err := t.validate(); err != nil {
 		return "", err
 	}
-	t, err = c.inspect(t, pending)
+	c, err := nightly()
 	if err != nil {
 		return "", err
 	}
@@ -429,9 +441,6 @@ func (c cli) readJSON(dst any, args ...string) error {
 		if args[0] == "terminal" && terminalID.MatchString(args[1]) &&
 			(hasErrorCode(out, err, "selector.not_found") || hasErrorCode(out, err, "resource.not_found")) {
 			err = fmt.Errorf("%w: %w", ErrIdentity, err)
-			if args[2] == "show" {
-				err = fmt.Errorf("%w: %w", ErrTerminalMissing, err)
-			}
 		}
 		return fmt.Errorf("cmux %s: %w", strings.Join(args, " "), err)
 	}
@@ -446,15 +455,15 @@ func (c cli) json(timeout time.Duration, input string, args ...string) ([]byte, 
 }
 
 type cliError struct {
-	cause  error
-	stderr string
+	cause      error
+	diagnostic string
 }
 
 func (e *cliError) Error() string {
-	if e.stderr == "" {
+	if e.diagnostic == "" {
 		return e.cause.Error()
 	}
-	return e.cause.Error() + ": " + e.stderr
+	return e.cause.Error() + ": " + e.diagnostic
 }
 
 func (e *cliError) Unwrap() error { return e.cause }
@@ -474,7 +483,19 @@ func (c cli) run(timeout time.Duration, input string, args ...string) ([]byte, e
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	return out, &cliError{cause: err, stderr: strings.TrimSpace(stderr.String())}
+	diagnostic := strings.TrimSpace(stderr.String())
+	if diagnostic == "" {
+		var response struct{ Code, Message string }
+		if json.Unmarshal(out, &response) == nil {
+			if code := strings.Join(strings.Fields(response.Code), " "); code != "" {
+				diagnostic = fmt.Sprintf("%.128s", code)
+				if message := strings.Join(strings.Fields(response.Message), " "); message != "" {
+					diagnostic += fmt.Sprintf(": %.512s", message)
+				}
+			}
+		}
+	}
+	return out, &cliError{cause: err, diagnostic: diagnostic}
 }
 
 func commandExit(err error, code int) bool {
@@ -486,7 +507,7 @@ func hasErrorCode(out []byte, err error, code string) bool {
 	var response struct{ Code string }
 	var failure *cliError
 	if len(bytes.TrimSpace(out)) == 0 && errors.As(err, &failure) {
-		out = []byte(failure.stderr)
+		out = []byte(failure.diagnostic)
 	}
 	return json.Unmarshal(out, &response) == nil && response.Code == code
 }

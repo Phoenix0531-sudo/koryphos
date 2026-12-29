@@ -277,8 +277,8 @@ func TestInspectHarnessState(t *testing.T) {
 	for _, tc := range []struct {
 		name, row, records, state, sequence, status, kind string
 	}{
-		{"no root", "idle", `[{"app":"claude","state":"idle","updated_seq":"1"}]`, "", "", "starting", ""},
-		{"delayed root", "working", `[{"app":"codex","state":"idle","status":"done","updated_seq":"6"},{"app":"claude","state":"blocked"}]`, "idle", "6", "idle", ""},
+		{"no root", "idle", `[{"app":"claude-code","state":"idle","updated_seq":"1"}]`, "", "", "starting", ""},
+		{"delayed root", "working", `[{"app":"codex","state":"idle","status":"done","updated_seq":"6"},{"app":"claude-code","state":"blocked"}]`, "idle", "6", "idle", ""},
 		{"trust", "idle", `[{"app":"codex","id":"startup/trust","kind":"permission","state":"blocked","updated_seq":"1"}]`, "", "", "blocked", "startup/trust"},
 		{"hooks", "working", `[{"app":"codex","state":"idle","updated_seq":"5"},{"app":"codex","id":"startup/hooks","state":"blocked","updated_seq":"6"}]`, "idle", "5", "blocked", "startup/hooks"},
 		{"permission", "done", `[{"app":"codex","state":"blocked","kind":"permission","updated_seq":"6"}]`, "blocked", "6", "blocked", "permission"},
@@ -306,14 +306,13 @@ func TestInspectPendingAgentRegistration(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useFake(t, show(true, "running", ""), list(tc.row),
-				show(true, "running", ""), list(tc.row),
 				fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: `{"text":"Starting"}`},
 				show(true, "running", ""), list(tc.row))
 			got, err := Inspect(worker(), true)
 			if err != nil || got.Status != "starting" {
 				t.Fatalf("Inspect pending = %+v, %v", got, err)
 			}
-			if screen, err := Read(got, true); err != nil || screen != "Starting" {
+			if screen, err := Read(got); err != nil || screen != "Starting" {
 				t.Fatalf("Read pending = %q, %v", screen, err)
 			}
 			if got, err := Inspect(worker(), false); !errors.Is(err, ErrIdentity) {
@@ -328,10 +327,50 @@ func TestInspectMissingSelector(t *testing.T) {
 	useFake(t, fault, show(true, "running", ""), list(listRow("idle")),
 		fakeStep{Exit: 1, Stdout: `{"code":"resource.not_found"}`, Args: []string{"--json", "terminal", id, "status"}})
 	for _, pending := range []bool{true, false} {
-		got, err := Inspect(worker(), pending)
-		if !errors.Is(err, ErrIdentity) || errors.Is(err, ErrTerminalMissing) != pending || got.Status != "unknown" {
+		if got, err := Inspect(worker(), pending); !errors.Is(err, ErrIdentity) ||
+			errors.Is(err, ErrTerminalMissing) != pending || got.Status != "unknown" {
 			t.Fatalf("Inspect = %+v, %v", got, err)
 		}
+	}
+}
+
+func TestInspectClosedTabAndAlternateTabs(t *testing.T) {
+	for _, tc := range []struct {
+		name, terminalID, tabFields string
+		closed, attached            bool
+	}{
+		{"closed", id, `"tab_id":null,"tab_ids":[]`, true, false},
+		{"different terminal", "term_other", `"tab_id":null,"tab_ids":[]`, false, false},
+		{"incomplete record", id, `"tab_id":null`, false, false},
+		{"other tab", id, `"tab_id":"tab_other","tab_ids":["tab_other"]`, false, false},
+		{"other primary and recorded alternate", id, fmt.Sprintf(`"tab_id":"tab_other","tab_ids":["tab_other",%q]`, tab), false, true},
+		{"recorded tab without primary", id, fmt.Sprintf(`"tab_id":null,"tab_ids":[%q]`, tab), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := []fakeStep{{
+				Args:   []string{"--json", "terminal", id, "show"},
+				Stdout: fmt.Sprintf(`{"id":%q,"running":true,"lifecycle":"running",%s}`, tc.terminalID, tc.tabFields),
+			}}
+			if tc.attached {
+				steps = append(steps, list(listRow("idle")), status(`[{"app":"codex","state":"idle","updated_seq":"1"}]`))
+			}
+			useFake(t, steps...)
+			got, err := Inspect(worker(), false)
+			switch {
+			case tc.attached:
+				if err != nil || got.Status != "idle" || got.Tab != tab {
+					t.Fatalf("Inspect = %+v, %v; want recorded tab at idle", got, err)
+				}
+			case tc.closed:
+				if !errors.Is(err, ErrTerminalMissing) || got.Status != "unknown" || !strings.Contains(err.Error(), "tab was closed") {
+					t.Fatalf("Inspect = %+v, %v; want closed tab", got, err)
+				}
+			default:
+				if !errors.Is(err, ErrIdentity) || errors.Is(err, ErrTerminalMissing) || got.Status != "unknown" {
+					t.Fatalf("Inspect = %+v, %v; want identity error", got, err)
+				}
+			}
+		})
 	}
 }
 
@@ -349,33 +388,41 @@ func TestInspectRetainsExitZero(t *testing.T) {
 }
 
 func TestReadRejectsMissingText(t *testing.T) {
-	useFake(t, show(true, "running", ""), list(listRow("idle")), status("[]"),
-		fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: "{}"})
-	if _, err := Read(worker(), false); err == nil {
+	useFake(t, fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: "{}"})
+	if _, err := Read(worker()); err == nil || !strings.Contains(err.Error(), "no text field") {
 		t.Fatal("Read accepted a response without screen text")
 	}
 }
 
-func TestSecondaryHarnessIdentity(t *testing.T) {
-	for _, h := range []string{"claude", "opencode"} {
-		dir := t.TempDir()
-		argv := []string{"/bin/" + h}
-		start := startStep(dir, "tab", "ready", 0, argv)
-		for i, arg := range start.Args {
-			if arg == "codex" {
-				start.Args[i] = h
+func TestHarnessIdentityAndStatusApp(t *testing.T) {
+	for _, tc := range []struct {
+		name, harness, app, wantStatus, wantState, wantSeq string
+	}{
+		{"Claude Code", "claude", "claude-code", "idle", "idle", "1"},
+		{"OpenCode", "opencode", "opencode", "idle", "idle", "1"},
+		{"Codex", "codex", "codex", "idle", "idle", "1"},
+		{"Codex inside Claude", "claude", "codex", "starting", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			argv := []string{"/bin/" + tc.harness}
+			start := startStep(dir, "tab", "ready", 0, argv)
+			for i, arg := range start.Args {
+				if arg == "codex" {
+					start.Args[i] = tc.harness
+				}
 			}
-		}
-		useFake(t, start, show(true, "running", ""), list(strings.Replace(listRow("working"), "codex", h, 1)),
-			status(fmt.Sprintf(`[{"app":%q,"state":"idle","updated_seq":"1"}]`, h)))
-		got, err := Start(name, pane, "tab", dir, h, argv)
-		if err != nil || got.Status != "starting" {
-			t.Fatalf("%s launch: %+v %v", h, got, err)
-		}
-		got, err = Inspect(got, true)
-		if err != nil || got.Status != "idle" {
-			t.Fatalf("%s inspect: %+v %v", h, got, err)
-		}
+			useFake(t, start, show(true, "running", ""), list(strings.Replace(listRow("working"), "codex", tc.harness, 1)),
+				status(fmt.Sprintf(`[{"app":%q,"id":"","kind":null,"state":"idle","status":"idle","updated_seq":"1"}]`, tc.app)))
+			got, err := Start(name, pane, "tab", dir, tc.harness, argv)
+			if err != nil || got.Status != "starting" {
+				t.Fatalf("Start = %+v, %v", got, err)
+			}
+			got, err = Inspect(got, true)
+			if err != nil || got.Status != tc.wantStatus || got.State != tc.wantState || got.Sequence != tc.wantSeq {
+				t.Fatalf("Inspect = %+v, %v", got, err)
+			}
+		})
 	}
 }
 
@@ -391,7 +438,8 @@ func TestSendReceiptAndRefusals(t *testing.T) {
 		{"wrong wait", fmt.Sprintf(`{"sent":true,"terminal":%q,"wait":"idle"}`, id), "", 0, false, false},
 		{"receipt and process error", fmt.Sprintf(`{"sent":true,"terminal":%q,"wait":"none"}`, id), "", 1, false, false},
 		{"dialog", "", `{"code":"agent.waiting_for_input"}`, 1, false, true},
-		{"not submitted", `{"code":"send.not_submitted"}`, "", 1, false, true},
+		{"not submitted", `{"code":"send.not_submitted"}`, "", 1, false, false},
+		{"not submitted on stderr", "", `{"code":"send.not_submitted","sent":true,"terminal":"term_fixture"}`, 1, false, false},
 		{"diagnostic only", `{"message":"agent.waiting_for_input"}`, "", 1, false, false},
 		{"timeout", `{"code":"send.not_submitted"}`, "", 124, false, false},
 		{"conflicting receipt", `{"sent":true,"terminal":"term_other","code":"send.not_submitted"}`, "", 1, false, false},
