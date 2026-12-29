@@ -384,7 +384,7 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	if runErr != nil {
 		var exit *exec.ExitError
 		if errors.As(runErr, &exit) && exit.ExitCode() > 0 && exit.ExitCode() != 124 && !receipt.Sent &&
-			(hasErrorCode(out, runErr, "agent.waiting_for_input") || hasErrorCode(out, runErr, "send.not_submitted")) {
+			hasErrorCode(out, runErr, "agent.waiting_for_input") {
 			return t, fmt.Errorf("%w: %w", ErrNotSent, runErr)
 		}
 		t.Status = "unknown"
