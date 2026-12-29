@@ -185,8 +185,13 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 			}
 			record.Terminal = observed
 		}
+		switch {
+		case record.Dispatch == pending:
+			record.Turn = notStarted
+		case record.Dispatch != stopped && !turnOver(record.Turn):
+			record.Turn = ended
+		}
 		record.Dispatch = stopped
-		observeTurn(&record, record)
 	} else {
 		switch {
 		case record.Dispatch == sending:

@@ -264,11 +264,6 @@ func observeTurn(record *terminalRecord, previous terminalRecord) {
 	case pending, sending:
 		record.Turn = notStarted
 		return
-	case stopped:
-		if !turnOver(record.Turn) {
-			record.Turn = ended
-		}
-		return
 	case submitted:
 	default:
 		return
@@ -373,6 +368,9 @@ func observationOutcome(record terminalRecord, observationErr error) (state, rea
 	case observationErr != nil:
 		return "uncertain", "cannot confirm terminal state: " + strings.Join(strings.Fields(observationErr.Error()), " ") + ". Run resume to recheck"
 	case record.Status == "exited":
+		if record.Turn == notStarted || record.Turn == running {
+			return "failed", "terminal exited. Inspect the work and report with -confirm-stopped"
+		}
 		return "failed", "terminal exited. Inspect the work and report the verified outcome"
 	case record.Status == "unknown" || record.Status == "":
 		return "uncertain", "terminal state is unknown. Run worker inspect or resume"

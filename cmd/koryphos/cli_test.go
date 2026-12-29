@@ -562,6 +562,12 @@ func TestCmuxCommandFixture(t *testing.T) {
 		mustInvoke(t, systemTerminal, "resume", "run")
 		task := mustTask(t, "task")
 		record, err := recordedTerminal(task)
+		if !strings.Contains(task.Blocker, "report with -confirm-stopped") {
+			t.Errorf("preflight exit blocker does not tell how to report: %q", task.Blocker)
+		}
+		if code, _, stderr := invoke(systemTerminal, "worker", "report", "run", "task", "-file", f.brief); code != 1 || !strings.Contains(stderr, "-confirm-stopped") {
+			t.Errorf("plain report for preflight exit = (%d, %q)", code, stderr)
+		}
 		if err != nil || task.State != "failed" || record.Dispatch != stopped ||
 			record.Status != "exited" || record.Exit == nil || *record.Exit != 7 {
 			t.Errorf("resume lost preflight exit: %+v (%v)", record, err)
@@ -574,7 +580,10 @@ func TestCmuxCommandFixture(t *testing.T) {
 			t.Errorf("preflight exit kept the slot: (%d, %q)", code, stderr)
 		}
 		mustInvoke(t, systemTerminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
-		mustInvoke(t, systemTerminal, "worker", "report", "run", "task", "-file", f.brief)
+		record, err = recordedTerminal(mustTask(t, "task"))
+		if err != nil || record.Turn != notStarted {
+			t.Errorf("confirming a preflight exit changed the turn: %+v (%v)", record, err)
+		}
 	})
 }
 
