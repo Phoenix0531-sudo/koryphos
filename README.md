@@ -2,14 +2,29 @@
 
 Koryphos lets a coding agent supervise local workers in visible cmux terminals on macOS. A replacement manager can recover the run, check the worktrees and continue without launching duplicate workers.
 
-## Install from a checkout
+## Install without cloning
 
 Use Go 1.24 or newer, Git with `git show-ref --exists`, a running cmux Nightly with local automation access and a signed-in Codex CLI on PATH. The ordinary cmux 0.65 CLI uses a different protocol. Set `CMUX_TUI_CLI` to the absolute Nightly CLI path if it differs from the bundled location.
 
+Once [PR #1](https://github.com/curedbylethe/koryphos/pull/1) merges into `main`, install the latest version from any directory.
+
 ```sh
-mkdir -p "$HOME/.local/bin"
-GOBIN="$HOME/.local/bin" go install ./cmd/koryphos
-export PATH="$HOME/.local/bin:$PATH"
+go install github.com/curedbylethe/koryphos/cmd/koryphos@latest
+```
+
+While the PR is open, install the tested preview instead.
+
+```sh
+go install github.com/curedbylethe/koryphos/cmd/koryphos@5a422d4b115c
+```
+
+To build from a local checkout, run `go install ./cmd/koryphos` at the repository root.
+
+Add Go's binary directory to your shell path, then check the installation and install the companion skill.
+
+```sh
+gobin=$(go env GOBIN)
+export PATH="${gobin:-$(go env GOPATH)/bin}:$PATH"
 koryphos version
 koryphos doctor
 koryphos skill install "$HOME/.agents/skills/koryphos"
