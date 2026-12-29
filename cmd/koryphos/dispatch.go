@@ -123,6 +123,9 @@ func (c cli) observe(record terminalRecord) (transport.Terminal, error) {
 
 func recordLaunch(runID, taskID string, terminal transport.Terminal, launchErr error) (*runs.Task, error) {
 	return updateTask(runID, taskID, func(task *runs.Task) error {
+		if task.State == "retired" {
+			return errors.New("worker retired during launch")
+		}
 		if len(task.Terminal) != 0 {
 			return errors.New("worker already has a recorded terminal")
 		}
@@ -130,7 +133,7 @@ func recordLaunch(runID, taskID string, terminal transport.Terminal, launchErr e
 		if task.State == "reserved" || task.State == "uncertain" {
 			switch {
 			case terminal.ID == "":
-				task.State, task.Blocker = "uncertain", "launch did not confirm a terminal. Locate the worker before starting another"
+				task.State, task.Blocker = "uncertain", "launch did not confirm a terminal. Locate the worker or use a separate worktree for a replacement"
 			case launchErr != nil:
 				task.State, task.Blocker = "uncertain", "launch returned an error with a terminal identity. Run worker inspect or resume"
 			default:
@@ -238,7 +241,7 @@ func recordSubmission(runID string, claimed *runs.Task, record terminalRecord) (
 		if err != nil {
 			return err
 		}
-		if current.Dispatch != sending || task.Attempt != claimed.Attempt || !sameTerminal(record.Terminal, current.Terminal) {
+		if task.State == "retired" || current.Dispatch != sending || task.Attempt != claimed.Attempt || !sameTerminal(record.Terminal, current.Terminal) {
 			return errors.New("worker dispatch record changed during submission")
 		}
 		// An observation made while send was in flight may already include the turn.
@@ -368,6 +371,9 @@ func recordObservation(runID string, previous *runs.Task, record terminalRecord,
 	return updateTask(runID, previous.ID, func(task *runs.Task) error {
 		if !sameSnapshot(task, previous) {
 			return errObservationConflict
+		}
+		if task.State == "retired" {
+			return nil
 		}
 		applyObservation(task, &record, observationErr)
 		if resultReason != "" {
@@ -545,7 +551,7 @@ func markUnrecorded(runID string, previous *runs.Task) (*runs.Task, error) {
 			switch task.State {
 			case "reserved", "active", "blocked", "uncertain":
 				task.State = "uncertain"
-				task.Blocker = "launch has no verifiable terminal identity for " + workerName(runID, task.ID) + ". Locate the worker before starting another"
+				task.Blocker = "launch has no verifiable terminal identity for " + workerName(runID, task.ID) + ". Locate the worker or use a separate worktree for a replacement"
 			}
 		}
 		return nil

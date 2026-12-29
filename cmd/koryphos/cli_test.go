@@ -280,7 +280,7 @@ func TestResumeInterruptedLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustInvoke(t, f.terminal, "resume", "run")
-	if task := mustTask(t, "crashed"); task.State != "uncertain" || task.Blocker == "" {
+	if task := mustTask(t, "crashed"); task.State != "uncertain" || !strings.Contains(task.Blocker, "separate worktree") {
 		t.Fatalf("unrecorded launch was not recovered: %+v", task)
 	}
 }

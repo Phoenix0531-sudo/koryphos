@@ -2,6 +2,7 @@ package runs
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,5 +165,27 @@ func TestHandoffPredecessorEligibility(t *testing.T) {
 	if task.Replaces != r.ID+"/"+original.ID || task.Handoff == nil ||
 		task.Handoff.Head != original.Start || len(task.Handoff.Paths) != 0 {
 		t.Fatalf("same-run handoff = %+v, evidence = %+v", task, task.Handoff)
+	}
+}
+
+func TestHandoffRefusesPredecessorTreeWriter(t *testing.T) {
+	repo := testRepo(t)
+	home := testRun(t, repo, 3)
+	other := anotherRun(t, "other", repo, 3)
+	original := reserveTask(t, home.ID, "original", repo)
+	reportTask(t, home.ID, original.ID)
+	reserveTask(t, other.ID, "writer", repo)
+	tree := filepath.Join(t.TempDir(), "replacement")
+	testGit(t, repo, "worktree", "add", "-b", "replacement", tree)
+	request := Reservation{ID: "next", Tree: tree, Replaces: original.ID}
+	_, err := Reserve(home.ID, request)
+	requireHolder(t, err, other.ID, "writer", "reserved")
+
+	reportTask(t, other.ID, "writer")
+	if _, err := Reserve(other.ID, Reservation{ID: "reader", Tree: repo, Config: json.RawMessage(`{"sandbox":"read-only"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Reserve(home.ID, request); err != nil {
+		t.Fatalf("handoff with a reader on the predecessor tree: %v", err)
 	}
 }
