@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/curedbylethe/koryphos/internal/runs"
@@ -151,41 +150,44 @@ func submittedAttempt(task *runs.Task, dispatch string) int {
 	}
 }
 
+// matchCodexBriefs returns the newest attempt whose brief the session has
+// received, or 0. The input holds every user message of the session so far, so
+// a brief that several attempts share must appear once for each of them. When
+// the first brief is absent, the harness compacted the history and one is enough.
 func matchCodexBriefs(task *runs.Task, last int, input []string) (int, error) {
-	if len(input) == 0 {
-		return 0, nil
+	received := make(map[string]int, len(input))
+	for _, message := range input {
+		received[strings.TrimSpace(message)]++
 	}
-	for i, message := range input {
-		input[i] = strings.TrimSpace(message)
-	}
-	matched, newest := 0, 0
-	for candidate := 1; candidate <= last; candidate++ {
-		path := task.Attempts[candidate].Brief
-		if candidate == task.Attempt {
+	briefs := make([]string, last+1)
+	needed := make([]int, last+1)
+	seen := make(map[string]int, last)
+	var readErr error
+	for attempt := 1; attempt <= last; attempt++ {
+		path := task.Attempts[attempt].Brief
+		if attempt == task.Attempt {
 			path = task.Brief
 		}
-		index := -1
-		if path != "" {
-			brief, err := os.ReadFile(path)
-			if err != nil {
-				return 0, fmt.Errorf("read brief for attempt %d: %w", candidate, err)
-			}
-			index = slices.Index(input, strings.TrimSpace(string(brief)))
+		brief, err := os.ReadFile(path)
+		if err != nil {
+			readErr = errors.Join(readErr, fmt.Errorf("read brief for attempt %d: %w", attempt, err))
+			continue
 		}
-		if matched == candidate-1 && index >= 0 {
-			matched = candidate
-			input = input[index+1:]
-		} else if matched != 0 {
-			break
-		} else if index >= 0 {
-			newest = candidate
+		briefs[attempt] = strings.TrimSpace(string(brief))
+		seen[briefs[attempt]]++
+		needed[attempt] = seen[briefs[attempt]]
+	}
+	compacted := last > 0 && received[briefs[1]] == 0
+	for attempt := last; attempt > 0; attempt-- {
+		if needed[attempt] == 0 {
+			return 0, readErr // The answer may belong to this lost brief.
+		}
+		count := received[briefs[attempt]]
+		if count >= needed[attempt] || compacted && count > 0 {
+			return attempt, nil
 		}
 	}
-	if matched != 0 {
-		return matched, nil
-	}
-	// Compaction can remove the initial brief and leave only later messages.
-	return newest, nil
+	return 0, nil
 }
 
 func turnReceiver(runID, taskID string) ([]string, error) {

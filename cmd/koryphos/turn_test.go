@@ -590,3 +590,41 @@ func TestTurnKeepsRetiredWorker(t *testing.T) {
 		t.Fatalf("late response changed a retired worker: (%d, %q), %+v", code, stderr, after)
 	}
 }
+
+func TestMatchCodexBriefs(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		briefs  []string // an empty brief stands for a lost file
+		input   []string
+		want    int
+		wantErr bool
+	}{
+		{"reused brief after compaction", []string{"A", "B", "A", "C"}, []string{"A", "C"}, 4, false},
+		{"late answer to a brief before its reuse", []string{"A", "B", "A"}, []string{"A", "B"}, 2, false},
+		{"reused brief", []string{"A", "B", "A"}, []string{"A", "B", "typed", "A"}, 3, false},
+		{"lost older brief", []string{"", "B"}, []string{"A", "B"}, 2, false},
+		{"lost current brief", []string{"A", ""}, []string{"A", "B"}, 0, true},
+		{"only lost briefs", []string{""}, []string{"A"}, 0, true},
+		{"other session", []string{"A"}, []string{"make a title for A"}, 0, false},
+		{"no input", []string{"A"}, nil, 0, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			task := &runs.Task{Attempt: len(test.briefs)}
+			for i, brief := range test.briefs {
+				path := filepath.Join(dir, strconv.Itoa(i))
+				if brief != "" {
+					if err := os.WriteFile(path, []byte(brief+"\n"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				task.SaveAttempt(i+1, runs.AttemptRecord{Brief: path})
+				task.Brief = path
+			}
+			got, err := matchCodexBriefs(task, task.Attempt, test.input)
+			if got != test.want || (err != nil) != test.wantErr {
+				t.Fatalf("attempt = %d, %v; want %d, error %t", got, err, test.want, test.wantErr)
+			}
+		})
+	}
+}

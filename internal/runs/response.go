@@ -25,14 +25,15 @@ type Response struct {
 	ReceivedAt time.Time `json:"received_at"`
 }
 
-// UpdateResponse bounds lock contention so the receiver can return to the harness.
+// UpdateResponse outlasts a command that holds the lock while it checks many
+// worktrees, because a lost response cannot be read again.
 func UpdateResponse(stateHome, id string, change func(*Run) error) error {
 	dir, err := runDir(stateHome, id)
 	if err != nil {
 		return err
 	}
 	_, err = updateWithLock(id, dir, change, os.Rename, func(dir string) (*os.File, error) {
-		return lockRunFor(dir, 5*time.Second)
+		return lockRunFor(dir, 30*time.Second)
 	})
 	return err
 }
