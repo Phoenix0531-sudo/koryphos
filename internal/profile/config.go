@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -212,7 +213,11 @@ func readConfig(path string, project bool) (config, error) {
 		return config{}, fmt.Errorf("%s: %w", path, err)
 	}
 	for _, name := range profileNames(cfg) {
-		if _, err := cfg.accountHome(cfg.Profiles[name].Account); err != nil {
+		s := cfg.Profiles[name]
+		if _, err := cfg.accountHome(s.Account); err != nil {
+			if harnessErr := s.harnessValueError("account", s.Account); harnessErr != nil {
+				err = harnessErr
+			}
 			return config{}, fmt.Errorf("profile %q: %w", name, err)
 		}
 	}
@@ -248,21 +253,28 @@ func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 				return fmt.Errorf("invalid profile name %q", key[1])
 			}
 			if len(key) == 3 {
-				if err := cfg.Profiles[key[1]].validateKey(key[2], meta.Type(key...)); err != nil {
+				s := cfg.Profiles[key[1]]
+				if err := s.validateKey(key[2], meta.Type(key...)); err != nil {
 					return fmt.Errorf("profile %q: %w", key[1], err)
 				}
 				if project {
 					switch key[2] {
 					case "account", "native_profile":
-						s := cfg.Profiles[key[1]]
 						value := s.Account
 						if key[2] == "native_profile" {
 							value = s.NativeProfile
 						}
 						return fmt.Errorf("%s %q is Codex-only and belongs in user config. Omit it from project config", key[2], value)
 					case "sandbox":
-						if !oneOf(cfg.Profiles[key[1]].Sandbox, "workspace-write", "read-only", "default", "plan") {
-							return fmt.Errorf("profile %q: %w", key[1], allowedValue("project sandbox", cfg.Profiles[key[1]].Sandbox, "workspace-write", "read-only", "default", "plan"))
+						allowed := []string{"workspace-write", "read-only", "default", "plan"}
+						if !oneOf(s.Sandbox, allowed...) {
+							allowed = slices.DeleteFunc(allowed, func(value string) bool {
+								return s.harnessValueError("sandbox", value) != nil
+							})
+							if len(allowed) == 0 {
+								return fmt.Errorf("profile %q: %w", key[1], s.harnessValueError("sandbox", s.Sandbox))
+							}
+							return fmt.Errorf("profile %q: %w", key[1], allowedValue("project sandbox", s.Sandbox, allowed...))
 						}
 					}
 				}
@@ -319,6 +331,9 @@ func (s Settings) validateKey(key, kind string) error {
 		return fmt.Errorf("%s must be a nonempty string", key)
 	}
 	if value == "" {
+		if err := s.harnessValueError(key, value); err != nil {
+			return err
+		}
 		return emptySetting(key)
 	}
 	return nil

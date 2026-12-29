@@ -188,6 +188,47 @@ func TestProjectSandboxCannotWeakenUserProfile(t *testing.T) {
 	}
 }
 
+func TestFileDiagnosticsUseNamedHarness(t *testing.T) {
+	for _, tt := range []struct {
+		name, harness, setting, want string
+		project                      bool
+	}{
+		{"Claude effort", "claude", "effort = 'extreme'", `unsupported Claude effort "extreme". Accepted values are low, medium, high, xhigh, max`, false},
+		{"Claude speed", "claude", "speed = 'turbo'", `speed "turbo" is Codex-only. Omit speed for claude`, true},
+		{"OpenCode speed", "opencode", "speed = ''", `speed "" is Codex-only. Omit speed for opencode`, false},
+		{"Claude account", "claude", "account = 'unknown'", `account "unknown" is Codex-only. Omit account for claude`, false},
+		{"OpenCode account", "opencode", "account = 'unknown'", `account "unknown" is Codex-only. Omit account for opencode`, false},
+		{"Claude project sandbox", "claude", "sandbox = 'extreme'", `unsupported project sandbox "extreme". Accepted values are default, plan`, true},
+		{"OpenCode effort", "opencode", "effort = 'extreme'", `opencode does not support effort "extreme". Omit effort for opencode`, false},
+		{"unspecified harness", "", "effort = 'extreme'", `unsupported effort "extreme". Accepted values are none, minimal, low, medium, high, xhigh, max, ultra`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, user, project := testConfig(t)
+			path := user
+			if tt.project {
+				path = project
+			}
+			input := "[profiles.review]\n" + tt.setting + "\n"
+			if tt.harness != "" {
+				input += "harness = '" + tt.harness + "'\n"
+			}
+			writeFile(t, path, input, 0600)
+			if _, err := Resolve(root, "review", Settings{Harness: "codex"}, Settings{}); err == nil || !strings.HasSuffix(err.Error(), tt.want) {
+				t.Fatalf("Resolve error = %v; want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestFileHarnessCanBeOverridden(t *testing.T) {
+	root, user, _ := testConfig(t)
+	writeFile(t, user, "[accounts]\nwork = '/codex'\n[profiles.review]\nharness = 'claude'\neffort = 'ultra'\nspeed = 'fast'\naccount = 'work'\n", 0600)
+	got, err := Resolve(root, "review", Settings{Harness: "codex"}, Settings{})
+	if err != nil || got.Harness != "codex" || got.Effort != "ultra" || got.Speed != "fast" || got.Account != "work" {
+		t.Fatalf("Resolve with harness override = %+v, %v", got, err)
+	}
+}
+
 func TestCommandCodex(t *testing.T) {
 	root, user, _ := testConfig(t)
 	bin := t.TempDir()

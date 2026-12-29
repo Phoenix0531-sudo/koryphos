@@ -42,11 +42,17 @@ func (s Settings) validateValues() error {
 		{"workflow", s.Workflow},
 	} {
 		if field.value != "" && !identifier.MatchString(field.value) {
+			if err := s.harnessValueError(field.name, field.value); err != nil {
+				return err
+			}
 			return fmt.Errorf("%s %q must be an identifier (letters, digits, underscores and hyphens, with no leading hyphen)", field.name, field.value)
 		}
 	}
 	if strings.HasPrefix(s.Model, "-") || strings.TrimSpace(s.Model) != s.Model ||
 		strings.ContainsFunc(s.Model, unicode.IsControl) {
+		if err := s.harnessValueError("model", s.Model); err != nil {
+			return err
+		}
 		return fmt.Errorf("invalid model %q. Use a model name without a leading hyphen, surrounding whitespace or control characters", s.Model)
 	}
 	for _, field := range []struct {
@@ -61,6 +67,9 @@ func (s Settings) validateValues() error {
 		{"placement", s.Placement, []string{"tab", "right", "down"}},
 	} {
 		if err := allowedValue(field.name, field.value, field.allowed...); err != nil {
+			if harnessErr := s.harnessValueError(field.name, field.value); harnessErr != nil {
+				return harnessErr
+			}
 			return err
 		}
 	}
@@ -70,37 +79,48 @@ func (s Settings) validateValues() error {
 	return nil
 }
 
-func (s Settings) validate() error {
+func (s Settings) harnessValueError(name, value string) error {
 	if oneOf(s.Harness, "claude", "opencode") {
-		for _, field := range []struct{ name, value string }{
-			{"account", s.Account}, {"native_profile", s.NativeProfile}, {"speed", s.Speed},
-		} {
-			if field.value != "" {
-				return fmt.Errorf("%s %q is Codex-only. Omit %s for %s", field.name, field.value, field.name, s.Harness)
-			}
-		}
-		if err := allowedValue(s.Harness+" mode", s.Mode, "interactive"); err != nil {
-			return err
+		switch name {
+		case "account", "native_profile", "speed":
+			return fmt.Errorf("%s %q is Codex-only. Omit %s for %s", name, value, name, s.Harness)
+		case "mode":
+			return allowedValue(s.Harness+" mode", value, "interactive")
 		}
 	}
 	switch s.Harness {
 	case "codex":
-		if err := allowedValue("Codex sandbox", s.Sandbox, "workspace-write", "read-only"); err != nil {
-			return err
+		if name == "sandbox" {
+			return allowedValue("Codex sandbox", value, "workspace-write", "read-only")
 		}
 	case "claude":
-		if err := allowedValue("Claude sandbox (permission mode)", s.Sandbox, "default", "acceptEdits", "plan", "dontAsk"); err != nil {
-			return err
-		}
-		if err := allowedValue("Claude effort", s.Effort, claudeEfforts...); err != nil {
-			return err
+		switch name {
+		case "sandbox":
+			return allowedValue("Claude sandbox (permission mode)", value, "default", "acceptEdits", "plan", "dontAsk")
+		case "effort":
+			return allowedValue("Claude effort", value, claudeEfforts...)
 		}
 	case "opencode":
-		for _, field := range []struct{ name, value string }{
-			{"effort", s.Effort}, {"sandbox", s.Sandbox}, {"model", s.Model},
-		} {
-			if field.value != "" {
-				return fmt.Errorf("opencode does not support %s %q. Omit %s for opencode", field.name, field.value, field.name)
+		if oneOf(name, "effort", "sandbox", "model") {
+			return fmt.Errorf("opencode does not support %s %q. Omit %s for opencode", name, value, name)
+		}
+	}
+	return nil
+}
+
+func (s Settings) validate() error {
+	type field struct{ name, value string }
+	fields := []field{{"account", s.Account}, {"native_profile", s.NativeProfile}, {"speed", s.Speed}, {"mode", s.Mode}}
+	sandbox, effort := field{"sandbox", s.Sandbox}, field{"effort", s.Effort}
+	if s.Harness == "opencode" {
+		fields = append(fields, effort, sandbox, field{"model", s.Model})
+	} else {
+		fields = append(fields, sandbox, effort)
+	}
+	for _, field := range fields {
+		if field.value != "" {
+			if err := s.harnessValueError(field.name, field.value); err != nil {
+				return err
 			}
 		}
 	}
