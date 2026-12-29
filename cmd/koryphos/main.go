@@ -21,7 +21,7 @@ koryphos skill install DIR
 koryphos run create RUN [-limit N]
 koryphos status RUN
 koryphos resume RUN
-koryphos worker start RUN TASK -brief FILE [-tree DIR -profile NAME -after a,b -pane current -dry-run]
+koryphos worker start RUN TASK -brief FILE [-tree DIR -profile NAME -after a,b -replaces [RUN/]TASK -pane current -dry-run]
 koryphos worker send RUN TASK -brief FILE [-next N]
 koryphos worker wait RUN TASK [-timeout 30s]
 koryphos worker inspect RUN TASK

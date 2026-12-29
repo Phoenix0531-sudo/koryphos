@@ -22,6 +22,8 @@ func testGit(t *testing.T, dir string, args ...string) string {
 
 func testRepo(t *testing.T) string {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	dir := t.TempDir()
 	testGit(t, dir, "init", "--initial-branch=main")
 	testGit(t, dir, "commit", "--allow-empty", "-m", "base")

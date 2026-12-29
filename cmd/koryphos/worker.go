@@ -213,6 +213,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	tree := set.String("tree", "", "worker Git worktree")
 	name := set.String("profile", "default", "profile name")
 	after := set.String("after", "", "comma-separated dependencies")
+	replaces := set.String("replaces", "", "predecessor task ID or RUN/TASK")
 	pane := set.String("pane", "current", "manager pane")
 	dryRun := set.Bool("dry-run", false, "validate without launching")
 	var invocation, worker profile.Settings
@@ -297,6 +298,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	}
 	if _, err := runs.Reserve(runID, runs.Reservation{
 		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Config: config, Limit: settings.Concurrency,
+		Replaces: *replaces,
 	}); err != nil {
 		return nil, err
 	}

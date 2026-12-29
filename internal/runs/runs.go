@@ -39,6 +39,8 @@ type Task struct {
 	Attempt     int             `json:"attempt"`
 	Config      json.RawMessage `json:"config,omitempty"`
 	Access      string          `json:"access,omitempty"`
+	Replaces    string          `json:"replaces,omitempty"`
+	Handoff     *Handoff        `json:"handoff,omitempty"`
 	Terminal    json.RawMessage `json:"terminal,omitempty"`
 	CreatedAt   time.Time       `json:"created_at"`
 	UpdatedAt   time.Time       `json:"updated_at"`
@@ -52,6 +54,7 @@ type Reservation struct {
 	Deps            []string
 	Config          json.RawMessage
 	Limit           int
+	Replaces        string
 }
 
 // Reserve claims a worktree and publishes the task under the state lock.
@@ -114,6 +117,10 @@ func (r *Run) reserve(request Reservation) error {
 		return err
 	}
 	access := configuredAccess(config)
+	replaces, handoff, err := r.readHandoff(request.Replaces)
+	if err != nil {
+		return err
+	}
 	if err := r.checkOwnership(actual.root, access); err != nil {
 		return err
 	}
@@ -128,7 +135,8 @@ func (r *Run) reserve(request Reservation) error {
 	r.Tasks[id] = &Task{
 		ID: id, Tree: actual.root, Branch: actual.branch, Start: actual.head,
 		Brief: path, State: "reserved", Deps: slices.Clone(deps), Attempt: 1,
-		Config: slices.Clone(config), Access: access, CreatedAt: now, UpdatedAt: now,
+		Config: slices.Clone(config), Access: access, Replaces: replaces, Handoff: handoff,
+		CreatedAt: now, UpdatedAt: now,
 	}
 	return nil
 }

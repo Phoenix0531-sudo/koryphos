@@ -133,6 +133,11 @@ func update(id string, change func(*Run) error, rename func(string, string) erro
 		snapshot.Deps = slices.Clone(task.Deps)
 		snapshot.Config = slices.Clone(task.Config)
 		snapshot.Terminal = slices.Clone(task.Terminal)
+		if task.Handoff != nil {
+			handoff := *task.Handoff
+			handoff.Paths = slices.Clone(handoff.Paths)
+			snapshot.Handoff = &handoff
+		}
 		before[id] = snapshot
 	}
 	if err := change(r); err != nil {

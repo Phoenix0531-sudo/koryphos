@@ -117,6 +117,8 @@ func git(dir string, args ...string) (string, error) {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}
+	// Git status can otherwise refresh and write the index.
+	cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0")
 	output, err := cmd.Output()
 	if err != nil {
 		if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
