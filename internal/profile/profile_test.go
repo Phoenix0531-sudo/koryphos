@@ -327,7 +327,7 @@ func TestCommandRejectsUnsupportedSettings(t *testing.T) {
 		{Settings{Skill: "bad skill"}, "skill"},
 		{Settings{Workflow: "/work"}, "workflow"},
 		{Settings{Account: "missing"}, "unknown account"},
-		{Settings{Effort: "max"}, "Codex effort"},
+		{Settings{Effort: "custom"}, "effort"},
 		{Settings{Sandbox: "danger-full-access"}, "sandbox"},
 		{Settings{Harness: "claude", Mode: "exec"}, "mode"},
 		{Settings{Harness: "claude", Speed: "fast"}, "speed"},
@@ -347,5 +347,51 @@ func TestUnavailableHarness(t *testing.T) {
 	t.Setenv("PATH", dir)
 	if _, err := Command(Settings{Harness: "claude"}, dir, ""); err == nil {
 		t.Fatal("missing harness accepted")
+	}
+}
+
+func TestNormalTierOverridesFast(t *testing.T) {
+	root, _, _ := testConfig(t)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	codex := filepath.Join(bin, "codex")
+	writeFile(t, codex, "#!/bin/sh\nexit 99\n", 0700)
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	writeFile(t, filepath.Join(home, "config.toml"), "service_tier = 'fast'\n", 0600)
+
+	for _, speed := range []string{"", "normal"} {
+		settings, err := Resolve(root, "default", Settings{Speed: speed}, Settings{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Command(settings, root, "")
+		want := []string{codex, "-C", root, "--approve-for-me"}
+		if speed == "normal" {
+			want = append(want, "-c", "service_tier=default")
+		}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("Command with speed %q = %v, %v; want %v", speed, got, err, want)
+		}
+	}
+}
+
+func TestCodexEffortsAndOldConfig(t *testing.T) {
+	root, user, _ := testConfig(t)
+	for _, effort := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"} {
+		writeFile(t, user, "[profiles.default]\neffort = '"+effort+"'\nspeed = 'fast'\n", 0600)
+		got, err := Resolve(root, "", Settings{}, Settings{})
+		if err != nil || got.Effort != effort || got.Speed != "fast" {
+			t.Errorf("Resolve effort %q = %+v, %v", effort, got, err)
+		}
+	}
+	_, err := Resolve(root, "", Settings{Harness: "claude", Effort: "ultra", Speed: "fast"}, Settings{})
+	if err == nil || !strings.Contains(err.Error(), `speed "fast" is Codex-only`) {
+		t.Errorf("Resolve Codex-only speed = %v", err)
+	}
+	writeFile(t, user, "[profiles.default]\nharness = 'claude'\neffort = 'ultra'\n", 0600)
+	_, err = Resolve(root, "", Settings{}, Settings{})
+	if err == nil || !strings.Contains(err.Error(), `Claude effort "ultra". Accepted values are low, medium, high, xhigh, max`) {
+		t.Errorf("Resolve Claude effort = %v", err)
 	}
 }

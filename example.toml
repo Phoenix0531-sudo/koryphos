@@ -5,6 +5,7 @@ placement = "tab"
 harness = "codex"
 sandbox = "workspace-write"
 effort = "medium"
+speed = "normal" # Omit to use the Codex tier setting.
 
 [profiles.reviewer]
 harness = "claude"

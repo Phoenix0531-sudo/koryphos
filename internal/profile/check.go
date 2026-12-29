@@ -1,0 +1,174 @@
+package profile
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os/exec"
+	"path/filepath"
+	"time"
+)
+
+type CheckResult struct {
+	Profile   string   `json:"profile"`
+	Settings  Settings `json:"settings"`
+	Inherited []string `json:"inherited"`
+	Checks    []Check  `json:"checks"`
+}
+
+type Check struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+}
+
+const (
+	ok         = "ok"
+	failed     = "failed"
+	unverified = "unverified"
+)
+
+// CheckProfile resolves one profile and checks it without launching a session.
+func CheckProfile(ctx context.Context, root, name string) (CheckResult, error) {
+	if name == "" {
+		name = defaultName
+	}
+	user, project, err := readConfigs(root)
+	if err != nil {
+		return CheckResult{}, err
+	}
+	settings, err := resolve(name, user, project, Settings{}, Settings{})
+	if err != nil {
+		return CheckResult{}, err
+	}
+	result := CheckResult{Profile: name, Settings: settings, Inherited: settings.Inherited()}
+	binary, err := exec.LookPath(settings.Harness)
+	found := err == nil && filepath.IsAbs(binary)
+	executable := Check{"executable", failed, "executable not found on PATH"}
+	login := Check{"login", unverified, "login check unavailable"}
+	if found {
+		executable = Check{"executable", ok, "executable found on PATH"}
+		home := user.Accounts[settings.Account]
+		switch settings.Harness {
+		case "codex":
+			login = codexLogin(ctx, root, binary, home)
+		case "claude":
+			login = claudeLogin(ctx, root, binary)
+		}
+	}
+	model := Check{"model", unverified, "model check unavailable"}
+	effort := Check{"effort", unverified, "effort check unavailable"}
+	speed := Check{"speed", unverified, "speed check unavailable"}
+	if found && settings.Harness == "codex" && settings.Model != "" {
+		model, effort, speed = codexModelChecks(ctx, root, binary, user.Accounts[settings.Account], settings)
+	}
+	result.Checks = []Check{executable, login, model, effort, speed}
+	for i := range result.Checks {
+		if oneOf(result.Checks[i].Name, result.Inherited...) {
+			result.Checks[i].Status, result.Checks[i].Detail = unverified, "inherited from the harness"
+		}
+	}
+	return result, nil
+}
+
+func checkCommand(ctx context.Context, dir, binary, home string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Dir = dir
+	// A child that retains the output pipe must not hang the check.
+	cmd.WaitDelay = 100 * time.Millisecond
+	if home != "" {
+		cmd.Env = append(cmd.Environ(), "CODEX_HOME="+home)
+	}
+	return cmd
+}
+
+func codexLogin(parent context.Context, dir, binary, home string) Check {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	err := checkCommand(ctx, dir, binary, home, "login", "status").Run()
+	if ctx.Err() == nil {
+		if err == nil {
+			return Check{"login", ok, "signed in"}
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() > 0 {
+			return Check{"login", failed, "not signed in"}
+		}
+	}
+	return Check{"login", unverified, "could not check Codex login"}
+}
+
+func claudeLogin(parent context.Context, dir, binary string) Check {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	data, _ := checkCommand(ctx, dir, binary, "", "auth", "status").Output()
+	var status struct {
+		LoggedIn *bool `json:"loggedIn"`
+	}
+	if ctx.Err() != nil || json.Unmarshal(data, &status) != nil || status.LoggedIn == nil {
+		return Check{"login", unverified, "could not check Claude login"}
+	}
+	if *status.LoggedIn {
+		return Check{"login", ok, "signed in"}
+	}
+	return Check{"login", failed, "not signed in"}
+}
+
+type codexModel struct {
+	Slug    string `json:"slug"`
+	Efforts []struct {
+		Effort string `json:"effort"`
+	} `json:"supported_reasoning_levels"`
+	SpeedTiers []string `json:"additional_speed_tiers"`
+}
+
+func codexModelChecks(parent context.Context, dir, binary, home string, settings Settings) (Check, Check, Check) {
+	model := Check{"model", unverified, "Codex model catalog unavailable or unrecognized"}
+	effort := Check{"effort", unverified, "could not verify effort for the selected model"}
+	speed := Check{"speed", unverified, "could not verify speed for the selected model"}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	data, err := checkCommand(ctx, dir, binary, home, "debug", "models").Output()
+	var catalog struct {
+		Models []codexModel `json:"models"`
+	}
+	if err != nil || ctx.Err() != nil || json.Unmarshal(data, &catalog) != nil || catalog.Models == nil {
+		return model, effort, speed
+	}
+	for _, entry := range catalog.Models {
+		if entry.Slug == "" {
+			return model, effort, speed
+		}
+	}
+	for _, entry := range catalog.Models {
+		if entry.Slug != settings.Model {
+			continue
+		}
+		model = Check{"model", ok, "model found in the Codex catalog"}
+		if settings.Effort != "" && entry.Efforts != nil {
+			effort = Check{"effort", failed, "effort is not listed for the selected model"}
+			for _, level := range entry.Efforts {
+				if level.Effort == "" {
+					effort = Check{"effort", unverified, "Codex effort list is unrecognized"}
+					break
+				}
+				if level.Effort == settings.Effort {
+					effort = Check{"effort", ok, "effort is listed for the selected model"}
+				}
+			}
+		}
+		switch {
+		case settings.Speed == "normal":
+			// Codex accepts the default tier independently of additional tiers.
+			speed = Check{"speed", ok, "normal tier is supported"}
+		case settings.Speed == "fast" && entry.SpeedTiers != nil && !oneOf("", entry.SpeedTiers...):
+			speed = Check{"speed", failed, "fast tier is not listed for the selected model"}
+			if oneOf("fast", entry.SpeedTiers...) {
+				speed = Check{"speed", ok, "fast tier is listed for the selected model"}
+			}
+		}
+		return model, effort, speed
+	}
+	model = Check{"model", failed, "model not found in the Codex catalog"}
+	return model, effort, speed
+}

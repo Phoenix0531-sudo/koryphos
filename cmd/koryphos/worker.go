@@ -261,9 +261,6 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	}
 	settings, err := profile.Resolve(project, *name, invocation, worker)
 	if err != nil {
-		if *dryRun {
-			return nil, errors.New("dry run could not resolve worker settings")
-		}
 		return nil, err
 	}
 	if settings.Mode == "exec" {
@@ -271,17 +268,14 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	}
 	argv, err := profile.Command(settings, worktree, "")
 	if err != nil {
-		if *dryRun {
-			return nil, errors.New("dry run could not construct worker command")
-		}
 		return nil, err
 	}
 	if *dryRun {
-		settings.Account = ""
 		return struct {
 			DryRun bool `json:"dry_run"`
 			profile.Settings
-		}{true, settings}, nil
+			Inherited []string `json:"inherited"`
+		}{true, settings, settings.Inherited()}, nil
 	}
 	targetPane, err := resolvePane(*pane)
 	if err != nil {

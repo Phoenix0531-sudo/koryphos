@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"syscall"
 
 	"github.com/BurntSushi/toml"
@@ -58,24 +59,25 @@ var identifier = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*$`)
 // Resolve overlays the named profile from each file and then applies invocation
 // and worker settings, in increasing order of priority.
 func Resolve(root, name string, invocation, worker Settings) (Settings, error) {
-	if name == "" {
-		name = defaultName
-	}
-	if !identifier.MatchString(name) {
-		return Settings{}, fmt.Errorf("invalid profile name %q", name)
-	}
 	user, project, err := readConfigs(root)
 	if err != nil {
 		return Settings{}, err
 	}
+	return resolve(name, user, project, invocation, worker)
+}
+
+func resolve(name string, user, project config, invocation, worker Settings) (Settings, error) {
+	if name == "" {
+		name = defaultName
+	}
 	userSettings, inUser := user.Profiles[name]
 	projectSettings, inProject := project.Profiles[name]
 	if name != defaultName && !inUser && !inProject {
-		return Settings{}, fmt.Errorf("unknown profile %q", name)
+		return Settings{}, fmt.Errorf("unknown profile %q. Accepted names are %s", name, strings.Join(profileNames(user, project), ", "))
 	}
 	if oneOf(userSettings.Sandbox, "read-only", "plan") &&
 		projectSettings.Sandbox != "" && projectSettings.Sandbox != userSettings.Sandbox {
-		return Settings{}, fmt.Errorf("project profile %q weakens the user sandbox setting", name)
+		return Settings{}, fmt.Errorf("project profile %q sandbox %q weakens the user sandbox setting. Use %q or omit sandbox", name, projectSettings.Sandbox, userSettings.Sandbox)
 	}
 	s := Settings{Placement: "tab", Concurrency: 4}
 	for _, layer := range []Settings{
@@ -104,8 +106,12 @@ func List(root string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return profileNames(user, project), nil
+}
+
+func profileNames(configs ...config) []string {
 	names := map[string]struct{}{defaultName: {}}
-	for _, cfg := range []config{user, project} {
+	for _, cfg := range configs {
 		for name := range cfg.Profiles {
 			names[name] = struct{}{}
 		}
@@ -115,7 +121,7 @@ func List(root string) ([]string, error) {
 		list = append(list, name)
 	}
 	sort.Strings(list)
-	return list, nil
+	return list
 }
 
 func (s *Settings) overlay(v Settings) {
@@ -205,6 +211,11 @@ func readConfig(path string, project bool) (config, error) {
 	if err := cfg.validateKeys(meta, project); err != nil {
 		return config{}, fmt.Errorf("%s: %w", path, err)
 	}
+	for _, name := range profileNames(cfg) {
+		if _, err := cfg.accountHome(cfg.Profiles[name].Account); err != nil {
+			return config{}, fmt.Errorf("profile %q: %w", name, err)
+		}
+	}
 	return cfg, nil
 }
 
@@ -216,11 +227,14 @@ func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 		switch {
 		case len(key) == 1 && key[0] == "concurrency":
 			if cfg.Concurrency < 1 {
-				return fmt.Errorf("concurrency must be positive")
+				return fmt.Errorf("invalid concurrency %d. Use a positive integer", cfg.Concurrency)
 			}
 		case len(key) == 1 && key[0] == "placement":
-			if !oneOf(cfg.Placement, "tab", "right", "down") {
-				return fmt.Errorf("invalid placement %q", cfg.Placement)
+			if cfg.Placement == "" {
+				return emptySetting("placement")
+			}
+			if err := allowedValue("placement", cfg.Placement, "tab", "right", "down"); err != nil {
+				return err
 			}
 		case key[0] == "accounts":
 			if project {
@@ -240,10 +254,15 @@ func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 				if project {
 					switch key[2] {
 					case "account", "native_profile":
-						return fmt.Errorf("profile setting %s is user-only in config files", key[2])
+						s := cfg.Profiles[key[1]]
+						value := s.Account
+						if key[2] == "native_profile" {
+							value = s.NativeProfile
+						}
+						return fmt.Errorf("%s %q is Codex-only and belongs in user config. Omit it from project config", key[2], value)
 					case "sandbox":
 						if !oneOf(cfg.Profiles[key[1]].Sandbox, "workspace-write", "read-only", "default", "plan") {
-							return fmt.Errorf("unsafe project sandbox in profile %q", key[1])
+							return fmt.Errorf("profile %q: %w", key[1], allowedValue("project sandbox", cfg.Profiles[key[1]].Sandbox, "workspace-write", "read-only", "default", "plan"))
 						}
 					}
 				}
@@ -254,11 +273,9 @@ func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 	}
 	// Check profile values independently of inheritance so a higher layer cannot
 	// hide malformed or unknown values in a file.
-	for name, s := range cfg.Profiles {
+	for _, name := range profileNames(cfg) {
+		s := cfg.Profiles[name]
 		if err := s.validateValues(); err != nil {
-			return fmt.Errorf("profile %q: %w", name, err)
-		}
-		if _, err := cfg.accountHome(s.Account); err != nil {
 			return fmt.Errorf("profile %q: %w", name, err)
 		}
 	}
@@ -292,16 +309,26 @@ func (s Settings) validateKey(key, kind string) error {
 		value = s.NativeProfile
 	case "concurrency":
 		if kind != "Integer" || s.Concurrency < 1 {
-			return fmt.Errorf("concurrency must be a positive integer")
+			return fmt.Errorf("invalid concurrency %d. Use a positive integer", s.Concurrency)
 		}
 		return nil
 	default:
 		return fmt.Errorf("unknown setting %s", key)
 	}
-	if kind != "String" || value == "" {
+	if kind != "String" {
 		return fmt.Errorf("%s must be a nonempty string", key)
 	}
+	if value == "" {
+		return emptySetting(key)
+	}
 	return nil
+}
+
+func emptySetting(name string) error {
+	if name == "speed" {
+		return fmt.Errorf("speed %q is empty. Remove the key to inherit, or use %q for the normal tier", "", "normal")
+	}
+	return fmt.Errorf("%s %q is empty. Remove the key to inherit", name, "")
 }
 
 func (cfg config) accountHome(alias string) (string, error) {
@@ -310,7 +337,16 @@ func (cfg config) accountHome(alias string) (string, error) {
 	}
 	path, ok := cfg.Accounts[alias]
 	if !ok {
-		return "", fmt.Errorf("unknown account alias %q", alias)
+		aliases := make([]string, 0, len(cfg.Accounts))
+		for name := range cfg.Accounts {
+			aliases = append(aliases, name)
+		}
+		sort.Strings(aliases)
+		accepted := strings.Join(aliases, ", ")
+		if accepted == "" {
+			accepted = "none configured"
+		}
+		return "", fmt.Errorf("unknown account alias %q. Accepted aliases are %s", alias, accepted)
 	}
 	return path, nil
 }
