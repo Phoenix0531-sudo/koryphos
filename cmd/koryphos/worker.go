@@ -289,7 +289,9 @@ func (c cli) reportTerminal(previous *runs.Task, confirmStopped bool) (terminalR
 		if record.Status != "exited" {
 			return record, errors.New("recorded terminal has not exited")
 		}
-		record.Dispatch = stopped
+		if record.Dispatch != submitted { // A late answer to a submitted brief is still welcome.
+			record.Dispatch = stopped
+		}
 	case record.Status == "exited" || errors.Is(inspectErr, transport.ErrTerminalMissing):
 		if record.Turn != finished {
 			return record, errors.New("terminal closed without a finished turn. Use worker retire, or after a verified exit check the work and report with -confirm-stopped")

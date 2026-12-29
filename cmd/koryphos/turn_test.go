@@ -470,6 +470,11 @@ func TestCodexCompactedBriefAttribution(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	deliverTurn(t, codexPayload(t, "session", "late", "late response", "second brief"))
+	assertMissingResult(t, "attempt 3")
+	if got := readResult(t, "-attempt", "2"); got.Turn != "late" {
+		t.Fatalf("late result = %+v", got)
+	}
 	deliverTurn(t, codexPayload(t, "session", "compacted", "response", "second brief"))
 	if got := readResult(t); got.Attempt != 3 || got.Turn != "compacted" {
 		t.Fatalf("compacted result = %+v", got)
@@ -588,6 +593,75 @@ func TestTurnKeepsRetiredWorker(t *testing.T) {
 	code, _, stderr := invoke(terminalAPI{}, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task", payload)
 	if after := mustTask(t, "task"); code != 0 || !strings.Contains(stderr, "is retired") || !sameSnapshot(after, before) || len(after.Attempts) != 0 {
 		t.Fatalf("late response changed a retired worker: (%d, %q), %+v", code, stderr, after)
+	}
+}
+
+func TestResumeKeepsAnswerToInterruptedDispatch(t *testing.T) {
+	for _, state := range []string{"done", "idle"} {
+		t.Run(state, func(t *testing.T) {
+			f := submittedFixture(t)
+			setDispatch(t, sending)
+			f.terminal.send = func(transport.Terminal, string, time.Duration) (transport.Terminal, error) {
+				panic("answered brief was sent again")
+			}
+			deliverTurn(t, codexPayload(t, "session", "one", "response", "secret prompt"))
+			f.terminal.inspect = sample{state: state, seq: "12"}.observe
+			mustInvoke(t, f.terminal, "resume", "run")
+			assertStoredTurn(t, finished)
+			if code, _, _ := invoke(f.terminal, "worker", "send", "run", "task", "-brief", f.brief); code == 0 {
+				t.Fatal("answered brief was accepted again")
+			}
+			f.terminal.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+				return terminal, transport.ErrTerminalMissing
+			}
+			mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+			if task := mustTask(t, "task"); task.State != "reported" || task.Report != "response" {
+				t.Fatalf("report = %+v", task)
+			}
+		})
+	}
+}
+
+func TestLateAnswerAfterConfirmedExit(t *testing.T) {
+	for dispatch, stored := range map[string]bool{submitted: true, pending: false} {
+		t.Run(dispatch, func(t *testing.T) {
+			f := submittedFixture(t)
+			setDispatch(t, dispatch)
+			f.terminal.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+				terminal.Status = "exited"
+				return terminal, nil
+			}
+			mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+			before := mustTask(t, "task")
+			code, _, _ := invoke(terminalAPI{}, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task", codexPayload(t, "session", "late", "late response", "secret prompt"))
+			if stored && code != 0 {
+				t.Fatalf("late answer refused with exit %d", code)
+			}
+			after := mustTask(t, "task")
+			if after.State != "reported" || after.Report != before.Report {
+				t.Fatalf("late answer changed the report: %+v", after)
+			}
+			if got := after.Attempts[1].Response != nil; got != stored {
+				t.Fatalf("answer stored = %t, want %t", got, stored)
+			}
+		})
+	}
+}
+
+func setDispatch(t *testing.T, dispatch string) {
+	t.Helper()
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		record, err := recordedTerminal(task)
+		if err != nil {
+			return err
+		}
+		record.Dispatch, record.Turn = dispatch, notStarted
+		if dispatch == sending {
+			task.State = "uncertain"
+		}
+		return storeTerminal(task, record)
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

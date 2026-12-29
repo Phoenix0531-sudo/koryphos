@@ -229,10 +229,11 @@ func recordSubmission(runID string, claimed *runs.Task, record terminalRecord) (
 		if record.Dispatch == sending && record.Status != "exited" {
 			record.Status = "unknown"
 		}
-		if current.Turn == finished && record.Dispatch == submitted {
-			record.Turn = finished
+		hasResponse := task.Attempts[task.Attempt].Response != nil
+		if current.Turn == finished && (record.Dispatch == submitted || record.Dispatch == sending && hasResponse) {
+			record.Dispatch, record.Turn = submitted, finished
 		} else {
-			observeTurn(&record, current, task.Attempts[task.Attempt].Response != nil)
+			observeTurn(&record, current, hasResponse)
 		}
 		applyObservation(task, &record, nil)
 		return storeTerminal(task, record)
@@ -278,6 +279,9 @@ func turnOver(turn string) bool {
 
 // observeTurn is where evidence of completion is evaluated for the current attempt.
 func observeTurn(record *terminalRecord, previous terminalRecord, hasResponse bool) {
+	if previous.Turn == finished && hasResponse && record.Dispatch == sending {
+		record.Dispatch = submitted // Only a delivered brief gets an answer.
+	}
 	if previous.Turn == finished && hasResponse && record.State == "idle" && record.Status == "idle" {
 		record.Turn = finished
 		return

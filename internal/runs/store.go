@@ -131,17 +131,17 @@ func update(id string, change func(*Run) error, rename func(string, string) erro
 	if err != nil {
 		return nil, err
 	}
-	return updateWithLock(id, dir, change, rename, lockRun)
+	return updateDir(id, dir, change, rename)
 }
 
-func updateWithLock(id, dir string, change func(*Run) error, rename func(string, string) error, lock func(string) (*os.File, error)) (*Run, error) {
+func updateDir(id, dir string, change func(*Run) error, rename func(string, string) error) (*Run, error) {
 	if change == nil {
 		return nil, fmt.Errorf("run update requires a callback")
 	}
 	if err := checkRunDir(dir); err != nil {
 		return nil, err
 	}
-	held, err := lock(dir)
+	held, err := lockRun(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -356,33 +356,5 @@ func lockFile(path string) (*os.File, error) {
 			return nil, fmt.Errorf("lock %q: %w", path, err)
 		}
 		return file, nil
-	}
-}
-
-// lockRunFor waits in the same queue as every other command. Trying again and
-// again without waiting would lose to them each time.
-func lockRunFor(dir string, timeout time.Duration) (*os.File, error) {
-	type result struct {
-		file *os.File
-		err  error
-	}
-	locked := make(chan result)
-	expired := make(chan struct{})
-	go func() {
-		file, err := lockRun(dir)
-		select {
-		case locked <- result{file, err}:
-		case <-expired:
-			if err == nil {
-				file.Close()
-			}
-		}
-	}()
-	select {
-	case r := <-locked:
-		return r.file, r.err
-	case <-time.After(timeout):
-		close(expired)
-		return nil, errors.New("timed out waiting for run lock")
 	}
 }

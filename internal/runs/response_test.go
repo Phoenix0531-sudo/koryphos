@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func TestResponseWriterProcess(t *testing.T) {
@@ -75,30 +74,6 @@ func TestKilledResponseWriterPreservesOldRecord(t *testing.T) {
 	text, err := saved.ResponseText(*response)
 	if err != nil || response.Turn != "old" || text != "old response" {
 		t.Fatalf("committed response = %+v, %q, %v", response, text, err)
-	}
-}
-
-func TestResponseLockTimeout(t *testing.T) {
-	run := testRun(t, testRepo(t), 1)
-	held, err := lockRun(run.dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lock, err := lockRunFor(run.dir, time.Nanosecond)
-	if lock != nil {
-		lock.Close()
-	}
-	if err == nil || err.Error() != "timed out waiting for run lock" {
-		t.Fatalf("lock error = %v", err)
-	}
-	time.AfterFunc(50*time.Millisecond, func() { held.Close() })
-	// The waiter that gave up must not keep the lock.
-	for range 2 {
-		lock, err := lockRunFor(run.dir, 10*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		lock.Close()
 	}
 }
 
