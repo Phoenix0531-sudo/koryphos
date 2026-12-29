@@ -31,4 +31,8 @@ koryphos worker inspect demo reader
 koryphos resume demo
 ```
 
-Use a new run ID for a separate run. A timeout means work may still be pending. Inspect before sending anything. See the [runbook](cmd/koryphos/skill/references/runbook.md), [architecture and compatibility](docs/operations.md), [verification](docs/verification.md) and [dependency notices](docs/LICENSES-AND-ATTRIBUTION.md).
+Use a new run ID for a separate run. A timeout means work may still be pending. Inspect before sending anything. See the [runbook](cmd/koryphos/skill/references/runbook.md), [architecture and compatibility](docs/operations.md) and [verification](docs/verification.md).
+
+## License
+
+Koryphos uses the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and [dependency notices](docs/LICENSES-AND-ATTRIBUTION.md).
