@@ -137,10 +137,14 @@ func TestStrictConfiguration(t *testing.T) {
 	for _, tt := range []struct {
 		name, input string
 		project     bool
+		want        string
 	}{
-		{name: "unknown", input: "extra = 1"},
-		{name: "case sensitive", input: "Concurrency = 4"},
-		{name: "profile case sensitive", input: "[profiles.default]\nHarness = 'codex'"},
+		{name: "unknown", input: "extra = 'private value'", want: "unknown setting extra. Accepted keys are concurrency, placement, profiles, accounts"},
+		{name: "project unknown", input: "extra = 'private value'", project: true, want: "unknown setting extra. Accepted keys are concurrency, placement, profiles"},
+		{name: "case sensitive", input: "Concurrency = 4", want: "unknown setting Concurrency. Accepted keys are concurrency, placement, profiles, accounts"},
+		{name: "profile unknown", input: "[profiles.default]\nspeeed = 'private value'", want: "unknown setting profiles.default.speeed. Accepted keys are harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency, account, native_profile"},
+		{name: "profile case sensitive", input: "[profiles.default]\nHarness = 'codex'", want: "unknown setting Harness. Accepted keys are harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency, account, native_profile"},
+		{name: "profile name", input: "[profiles.'bad.name']", want: `invalid profile name "bad.name". Use ASCII letters, digits, underscores and hyphens, with no leading hyphen`},
 		{name: "wrong type", input: "concurrency = '4'"},
 		{name: "wrong profile shape", input: "[[profiles.default]]"},
 		{name: "wrong settings shape", input: "[profiles.default.model]"},
@@ -158,7 +162,7 @@ func TestStrictConfiguration(t *testing.T) {
 		{name: "option injection", input: "[profiles.other]\nmodel = '--config'", project: true},
 		{name: "executable", input: "[profiles.other]\nexecutable = '/bin/sh'", project: true},
 		{name: "arbitrary flags", input: "[profiles.other]\nflags = ['-c']", project: true},
-		{name: "secrets", input: "[profiles.other.env]\nTOKEN = 'example'", project: true},
+		{name: "secrets", input: "[profiles.other.env]\nTOKEN = 'private value'", project: true, want: "unknown setting profiles.other.env. Accepted keys are harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency"},
 		{name: "bad skill", input: "[profiles.other]\nskill = '$review'", project: true},
 		{name: "bad workflow", input: "[profiles.other]\nworkflow = '/review'", project: true},
 	} {
@@ -169,8 +173,12 @@ func TestStrictConfiguration(t *testing.T) {
 				path = project
 			}
 			writeFile(t, path, tt.input, 0600)
-			if _, err := List(root); err == nil {
+			_, err := List(root)
+			if err == nil {
 				t.Fatal("List accepted invalid config")
+			}
+			if tt.want != "" && (!strings.HasSuffix(err.Error(), tt.want) || strings.Contains(err.Error(), "private value")) {
+				t.Fatalf("List error = %v; want %q without the unknown value", err, tt.want)
 			}
 			if _, err := Resolve(root, "", Settings{}, Settings{Model: "test"}); err == nil {
 				t.Fatal("Resolve accepted invalid config")

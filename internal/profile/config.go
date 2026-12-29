@@ -226,7 +226,8 @@ func readConfig(path string, project bool) (config, error) {
 
 func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 	if keys := meta.Undecoded(); len(keys) != 0 {
-		return fmt.Errorf("unknown setting %s", keys[0])
+		key := keys[0]
+		return unknownSetting(key.String(), len(key) >= 3 && key[0] == "profiles", project)
 	}
 	for _, key := range meta.Keys() {
 		switch {
@@ -250,11 +251,11 @@ func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 			}
 		case key[0] == "profiles":
 			if len(key) >= 2 && !identifier.MatchString(key[1]) {
-				return fmt.Errorf("invalid profile name %q", key[1])
+				return fmt.Errorf("invalid profile name %q. Use ASCII letters, digits, underscores and hyphens, with no leading hyphen", key[1])
 			}
 			if len(key) == 3 {
 				s := cfg.Profiles[key[1]]
-				if err := s.validateKey(key[2], meta.Type(key...)); err != nil {
+				if err := s.validateKey(key[2], meta.Type(key...), project); err != nil {
 					return fmt.Errorf("profile %q: %w", key[1], err)
 				}
 				if project {
@@ -280,7 +281,7 @@ func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 				}
 			}
 		default:
-			return fmt.Errorf("unknown setting %s", key)
+			return unknownSetting(key.String(), false, project)
 		}
 	}
 	// Check profile values independently of inheritance so a higher layer cannot
@@ -294,7 +295,20 @@ func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 	return nil
 }
 
-func (s Settings) validateKey(key, kind string) error {
+func unknownSetting(key string, inProfile, project bool) error {
+	accepted := "concurrency, placement, profiles"
+	if inProfile {
+		accepted = "harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency"
+		if !project {
+			accepted += ", account, native_profile"
+		}
+	} else if !project {
+		accepted += ", accounts"
+	}
+	return fmt.Errorf("unknown setting %s. Accepted keys are %s", key, accepted)
+}
+
+func (s Settings) validateKey(key, kind string, project bool) error {
 	var value string
 	switch key {
 	case "harness":
@@ -325,7 +339,7 @@ func (s Settings) validateKey(key, kind string) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("unknown setting %s", key)
+		return unknownSetting(key, true, project)
 	}
 	if kind != "String" {
 		return fmt.Errorf("%s must be a nonempty string", key)
