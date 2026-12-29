@@ -70,7 +70,7 @@ func turnProcess(t *testing.T, args ...string) *exec.Cmd {
 func TestTurnCodexCompleteResponse(t *testing.T) {
 	submittedFixture(t)
 	text := strings.Repeat("quotes \"' and \\ and فارسی 🙂\n", 5000)
-	cmd := turnProcess(t, "turn", "run", "task", codexPayload(t, "session", "one", text, "private input"))
+	cmd := turnProcess(t, "turn", "run", "task", codexPayload(t, "session", "one", text, "secret prompt", "private input"))
 	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
 		t.Fatalf("receiver = %q, %v", out, err)
 	}
@@ -120,7 +120,7 @@ func TestTurnAttemptAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deliverTurn(t, codexPayload(t, "session", "late", "first response"))
+	deliverTurn(t, codexPayload(t, "session", "late", "first response", "secret prompt"))
 	assertMissingResult(t, "attempt 2")
 	if result := readResult(t, "-attempt", "1"); result.Turn != "late" {
 		t.Fatalf("late result = %+v", result)
@@ -144,7 +144,7 @@ func TestTurnReceiptDuringSubmission(t *testing.T) {
 	f.terminal.start = idleTestWorker
 	f.terminal.inspect = sample{state: "idle", seq: "10"}.observe
 	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
-		deliverTurn(t, codexPayload(t, "session", "one", "fast response"))
+		deliverTurn(t, codexPayload(t, "session", "one", "fast response", "secret prompt"))
 		return terminal, nil
 	}
 	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
@@ -156,12 +156,12 @@ func TestTurnReceiptDuringSubmission(t *testing.T) {
 
 func TestTurnRejectedPayloads(t *testing.T) {
 	submittedFixture(t)
-	payload := codexPayload(t, "session", "first", "kept")
+	payload := codexPayload(t, "session", "first", "kept", "secret prompt")
 	deliverTurn(t, payload)
 	for _, test := range []struct {
 		name, run, task, input, diagnostic string
 	}{
-		{"foreign session", "run", "task", codexPayload(t, "foreign", "other", "discarded"), "different session"},
+		{"foreign session", "run", "task", codexPayload(t, "foreign", "other", "discarded", "secret prompt"), "different session"},
 		{"unknown run", "missing", "task", payload, "missing"},
 		{"unknown task", "run", "missing", payload, "unknown task"},
 		{"malformed JSON", "run", "task", "{", "decode completion payload"},
@@ -197,7 +197,7 @@ func TestTurnParallelReceivers(t *testing.T) {
 	for i := range children {
 		child := &children[i]
 		n := strconv.Itoa(i)
-		child.cmd = turnProcess(t, "turn", "run", "task", codexPayload(t, "same-session", n, "response "+n))
+		child.cmd = turnProcess(t, "turn", "run", "task", codexPayload(t, "same-session", n, "response "+n, "secret prompt"))
 		child.cmd.Stdout, child.cmd.Stderr = &child.out, &child.out
 		if err := child.cmd.Start(); err != nil {
 			t.Fatal(err)
@@ -234,7 +234,7 @@ func TestTurnReceiptAndStoredReport(t *testing.T) {
 	for _, status := range []string{"idle", "closed", "exited"} {
 		t.Run(status, func(t *testing.T) {
 			f := submittedFixture(t)
-			deliverTurn(t, codexPayload(t, "session", "one", "full response\n"))
+			deliverTurn(t, codexPayload(t, "session", "one", "full response\n", "secret prompt"))
 			f.terminal.inspect = sample{state: "working", seq: "12"}.observe
 			code, _, stderr := invoke(f.terminal, "worker", "report", "run", "task")
 			if code != 1 || !strings.Contains(stderr, "turn is running") {
@@ -392,4 +392,73 @@ func TestWaitReloadsStoredTurn(t *testing.T) {
 		t.Fatalf("wait inspected %d times, blocker = %q", checks, task.Blocker)
 	}
 	assertStoredTurn(t, finished)
+}
+
+func TestCodexTitleSession(t *testing.T) {
+	for _, order := range []string{"title before worker", "title after worker"} {
+		t.Run(order, func(t *testing.T) {
+			submittedFixture(t)
+			title := codexPayload(t, "title-session", "title", `{"title":"Test task"}`, "Generate a concise, single-line task title")
+			worker := codexPayload(t, "worker-session", "one", "first response", "  secret prompt\n")
+			if order == "title before worker" {
+				deliverTurn(t, title)
+				assertMissingResult(t, "attempt 1")
+			}
+			deliverTurn(t, worker)
+			if order == "title after worker" {
+				deliverTurn(t, title)
+			}
+			if got := readResult(t); got.Session != "worker-session" || got.Text != "first response" {
+				t.Fatalf("worker result = %+v", got)
+			}
+			deliverTurn(t, codexPayload(t, "worker-session", "manual", "manual response", "user-typed message"))
+			if got := readResult(t); got.Turn != "manual" {
+				t.Fatalf("manual result = %+v", got)
+			}
+		})
+	}
+}
+
+func TestCodexRepeatedBriefAttribution(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
+	c := cli{terminal: f.terminal}
+	brief := "secret prompt\n"
+	task, err := c.followUp("run", mustTask(t, "task"), 2, brief)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.dispatch("run", task, brief); err != nil {
+		t.Fatal(err)
+	}
+	deliverTurn(t, codexPayload(t, "session", "late", "first response", "secret prompt"))
+	assertMissingResult(t, "attempt 2")
+	assertStoredTurn(t, notStarted)
+	if got := readResult(t, "-attempt", "1"); got.Turn != "late" {
+		t.Fatalf("first response = %+v", got)
+	}
+	deliverTurn(t, codexPayload(t, "session", "new", "second response", "secret prompt", "user-typed message", " secret prompt "))
+	if got := readResult(t); got.Attempt != 2 || got.Turn != "new" {
+		t.Fatalf("second response = %+v", got)
+	}
+}
+
+func TestCodexCompactedBriefAttribution(t *testing.T) {
+	f := submittedFixture(t)
+	c := cli{terminal: f.terminal}
+	for attempt := 2; attempt <= 3; attempt++ {
+		f.terminal.inspect = sample{state: "done", seq: strconv.Itoa(10 + attempt)}.observe
+		c.terminal = f.terminal
+		task, err := c.followUp("run", mustTask(t, "task"), attempt, "second brief")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.dispatch("run", task, "second brief"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deliverTurn(t, codexPayload(t, "session", "compacted", "response", "second brief"))
+	if got := readResult(t); got.Attempt != 3 || got.Turn != "compacted" {
+		t.Fatalf("compacted result = %+v", got)
+	}
 }

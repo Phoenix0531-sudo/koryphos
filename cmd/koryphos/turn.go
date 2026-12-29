@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/curedbylethe/koryphos/internal/runs"
@@ -72,7 +73,8 @@ func receiveTurn(args []string, stdin io.Reader) error {
 	}
 
 	runID, taskID := args[0], args[1]
-	return runs.UpdateResponse(runID, func(run *runs.Run) error {
+	ignored := errors.New("unmatched Codex session")
+	err = runs.UpdateResponse(runID, func(run *runs.Run) error {
 		task := run.Tasks[taskID]
 		if task == nil {
 			return fmt.Errorf("unknown task %q in run %q", taskID, runID)
@@ -84,16 +86,38 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		if record.Harness != "" && record.Harness != harness {
 			return errors.New("completion payload is from a different harness")
 		}
-		for _, attempt := range task.Attempts {
-			previous := attempt.Response
-			if previous != nil && previous.Terminal == record.ID && previous.Session != session {
-				return errors.New("completion payload is from a different session")
+		attempt := submittedAttempt(task, record.Dispatch)
+		matched := 0
+		if harness == "codex" {
+			matched, err = matchCodexBriefs(task, attempt, input)
+			if err != nil {
+				return err
 			}
 		}
 
-		attempt, err := responseAttempt(task, record.Dispatch, input)
-		if err != nil {
-			return err
+		knownSession := false
+		for _, attempt := range task.Attempts {
+			previous := attempt.Response
+			if previous == nil || previous.Terminal != record.ID {
+				continue
+			}
+			if previous.Session != session {
+				if harness == "codex" && matched == 0 {
+					return ignored
+				}
+				return errors.New("completion payload is from a different session")
+			}
+			knownSession = true
+		}
+		if harness == "codex" {
+			if matched != 0 {
+				attempt = matched
+			} else if !knownSession {
+				return ignored
+			}
+		}
+		if attempt < 1 {
+			return errors.New("no submitted brief for completion payload")
 		}
 		if err := run.StoreResponse(task, runs.Response{
 			Attempt: attempt, Session: session, Turn: turn, Terminal: record.ID,
@@ -106,45 +130,58 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		}
 		return nil
 	})
+	if errors.Is(err, ignored) {
+		return nil
+	}
+	return err
 }
 
-func responseAttempt(task *runs.Task, dispatch string, input []string) (int, error) {
-	attempt := task.Attempt
+func submittedAttempt(task *runs.Task, dispatch string) int {
 	switch dispatch {
 	case sending, submitted:
+		return task.Attempt
 	case pending:
-		attempt--
+		return task.Attempt - 1
 	default:
-		attempt = 0
+		return 0
 	}
-	if attempt < 1 {
-		return 0, errors.New("no submitted brief for completion payload")
-	}
+}
+
+func matchCodexBriefs(task *runs.Task, last int, input []string) (int, error) {
 	if len(input) == 0 {
-		return attempt, nil
+		return 0, nil
 	}
-	messages := make(map[string]bool, len(input))
-	for _, message := range input {
-		messages[strings.TrimSpace(message)] = true
+	for i, message := range input {
+		input[i] = strings.TrimSpace(message)
 	}
-	// Search newest first so reusing a brief selects its latest submission.
-	for candidate := attempt; candidate > 0; candidate-- {
+	matched, newest := 0, 0
+	for candidate := 1; candidate <= last; candidate++ {
 		path := task.Attempts[candidate].Brief
 		if candidate == task.Attempt {
 			path = task.Brief
 		}
-		if path == "" {
-			continue
+		index := -1
+		if path != "" {
+			brief, err := os.ReadFile(path)
+			if err != nil {
+				return 0, fmt.Errorf("read brief for attempt %d: %w", candidate, err)
+			}
+			index = slices.Index(input, strings.TrimSpace(string(brief)))
 		}
-		brief, err := os.ReadFile(path)
-		if err != nil {
-			return 0, fmt.Errorf("read brief for attempt %d: %w", candidate, err)
-		}
-		if messages[strings.TrimSpace(string(brief))] {
-			return candidate, nil
+		if matched == candidate-1 && index >= 0 {
+			matched = candidate
+			input = input[index+1:]
+		} else if matched != 0 {
+			break
+		} else if index >= 0 {
+			newest = candidate
 		}
 	}
-	return attempt, nil
+	if matched != 0 {
+		return matched, nil
+	}
+	// Compaction can remove the initial brief and leave only later messages.
+	return newest, nil
 }
 
 func turnReceiver(runID, taskID string) ([]string, error) {
