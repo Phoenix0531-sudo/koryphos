@@ -551,14 +551,11 @@ func TestCmuxCommandFixture(t *testing.T) {
 			checkCmuxSendError(t, tc.code)
 		})
 	}
-	t.Run("preflight exit", func(t *testing.T) {
+	t.Run("exit before brief without agent row", func(t *testing.T) {
 		f := fixture(t, 1)
 		file := cmuxSendFixture(t, f, 1)
-		t.Setenv("KORY_CLI_TEST_PREFLIGHT", file)
-		code, stdout, stderr := invoke(systemTerminal, "worker", "start", "run", "task", "-brief", f.brief)
-		if code != 3 || !json.Valid([]byte(stdout)) || !strings.Contains(stderr, "terminal exited") {
-			t.Fatalf("preflight exit = (%d, %q, %q)", code, stdout, stderr)
-		}
+		t.Setenv("KORY_CLI_TEST_EXIT_WHEN", "before")
+		checkWorkerResult(t, systemTerminal, 3, "task", "terminal exited", "worker", "start", "run", "task", "-brief", f.brief)
 		if _, err := os.Stat(file + ".brief"); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("preflight exit reached cmux send: %v", err)
 		}
@@ -581,6 +578,39 @@ func TestCmuxCommandFixture(t *testing.T) {
 	})
 }
 
+func TestWaitExitWithoutAgentRow(t *testing.T) {
+	f := fixture(t, 1)
+	file := cmuxSendFixture(t, f, 0)
+	terminal := systemTerminal
+	mustInvoke(t, terminal, "worker", "start", "run", "task", "-brief", f.brief)
+
+	clock := &fakeClock{}
+	clock.install(&terminal)
+	terminal.sleep = func(d time.Duration) {
+		if !clock.time.IsZero() || d != time.Second {
+			t.Fatalf("wait slept again after the exit, or slept for %v", d)
+		}
+		if err := os.WriteFile(file+".brief.gone", nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		clock.time = clock.time.Add(d)
+	}
+	checkWorkerResult(t, terminal, 3, "task", "terminal exited", "worker", "wait", "run", "task", "-timeout", "10m")
+	if elapsed := clock.time.Sub(time.Time{}); elapsed != time.Second {
+		t.Fatalf("wait returned after %v, want one poll interval", elapsed)
+	}
+
+	task := mustTask(t, "task")
+	record, err := recordedTerminal(task)
+	if err != nil || task.State != "failed" || record.Dispatch != submitted || record.Turn != ended ||
+		record.Status != "exited" || record.Exit == nil || *record.Exit != 0 {
+		t.Fatalf("wait did not preserve the exit: %+v, %+v (%v)", task, record, err)
+	}
+	if data, err := os.ReadFile(file + ".brief"); err != nil || string(data) != "secret prompt\n" {
+		t.Fatalf("submission = %q (%v), want one brief", data, err)
+	}
+}
+
 func cmuxSendFixture(t *testing.T, f testFixture, sendCode int) string {
 	t.Helper()
 	file := filepath.Join(filepath.Dir(f.brief), "cmux-fixture")
@@ -597,7 +627,7 @@ case "$2 $3" in
 		;;
 	'terminal list')
 		[ -f "$KORY_CLI_TEST_NAME" ] || { echo "[]"; exit 0; }
-		if [ -n "$KORY_CLI_TEST_PREFLIGHT" ] && [ -f "$KORY_CLI_TEST_PREFLIGHT.gone" ]; then
+		if [ "$KORY_CLI_TEST_EXIT_WHEN" = before ] || [ -f "$KORY_CLI_TEST_SUBMISSION.gone" ]; then
 			printf '[]\n'
 			exit 0
 		fi
@@ -607,19 +637,28 @@ case "$2 $3" in
 	'terminal term_fixture')
 		case "$4" in
 			show)
-				if [ -n "$KORY_CLI_TEST_PREFLIGHT" ]; then
-					: > "$KORY_CLI_TEST_PREFLIGHT.gone"
-					printf '{"id":"term_fixture","tab_id":"tab_fixture","running":false,"exit_status":7}\n'
+				if [ "$KORY_CLI_TEST_EXIT_WHEN" = before ]; then
+					printf '{"id":"term_fixture","tab_id":"tab_fixture","running":false,"lifecycle":"exited","exit":{"outcome":{"code":7,"kind":"exit"}}}\n'
+					exit 0
+				fi
+				if [ -f "$KORY_CLI_TEST_SUBMISSION.gone" ]; then
+					printf '{"id":"term_fixture","tab_id":"tab_fixture","running":false,"lifecycle":"exited","exit":{"outcome":{"code":0,"kind":"exit"}}}\n'
 					exit 0
 				fi
 				printf '{"id":"term_fixture","tab_id":"tab_fixture","running":true}\n'
 				;;
 			status)
-				printf '[{"app":"codex","state":"idle","updated_seq":"1"}]\n'
+				if [ -f "$KORY_CLI_TEST_SUBMISSION" ]; then
+					printf '[{"app":"codex","state":"working","updated_seq":"2"}]\n'
+				else
+					printf '[{"app":"codex","state":"idle","updated_seq":"1"}]\n'
+				fi
 				;;
 			send)
 				/bin/cat >> "$KORY_CLI_TEST_SUBMISSION"
-				if [ "$KORY_CLI_TEST_EXIT" = 1 ]; then
+				if [ "$KORY_CLI_TEST_EXIT" = 0 ]; then
+					printf '{"sent":true,"terminal":"term_fixture","wait":"none"}\n'
+				elif [ "$KORY_CLI_TEST_EXIT" = 1 ]; then
 					printf '%s\n' 'debug output mentioned agent.waiting_for_input after sending' >&2
 				fi
 				exit "$KORY_CLI_TEST_EXIT"
@@ -637,7 +676,7 @@ esac
 	t.Setenv("KORY_CLI_TEST_NAME", file+".name")
 	t.Setenv("KORY_CLI_TEST_SUBMISSION", file+".brief")
 	t.Setenv("KORY_CLI_TEST_EXIT", strconv.Itoa(sendCode))
-	t.Setenv("KORY_CLI_TEST_PREFLIGHT", "")
+	t.Setenv("KORY_CLI_TEST_EXIT_WHEN", "")
 	return file
 }
 

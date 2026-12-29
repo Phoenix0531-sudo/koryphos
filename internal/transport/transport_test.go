@@ -242,20 +242,22 @@ func TestStartRejectsIncompleteIdentity(t *testing.T) {
 
 func TestInspectRejectsIdentityDisagreement(t *testing.T) {
 	row := listRow("idle")
-	wrongShow := show(true, "running", "")
+	running := show(true, "running", "")
+	wrongShow := running
 	wrongShow.Stdout = strings.Replace(wrongShow.Stdout, tab, "tab_other", 1)
 	for _, tc := range []struct {
 		name  string
 		steps []fakeStep
 	}{
-		{"missing", []fakeStep{list("")}},
-		{"duplicate", []fakeStep{list(row + "," + row)}},
-		{"other terminal on tab", []fakeStep{list(strings.Replace(row, id, "term_other", 1))}},
-		{"moved workspace", []fakeStep{list(strings.Replace(row, workspace, "ws_other", 1))}},
-		{"replaced pane", []fakeStep{list(strings.Replace(row, pane, "pane_other", 1))}},
-		{"changed name", []fakeStep{list(strings.Replace(row, name, "other-worker", 1))}},
-		{"wrong harness", []fakeStep{list(strings.Replace(row, "codex", "claude", 1))}},
-		{"mismatched show", []fakeStep{list(row), wrongShow}},
+		{"missing", []fakeStep{running, list("")}},
+		{"duplicate", []fakeStep{running, list(row + "," + row)}},
+		{"other terminal on tab", []fakeStep{running, list(strings.Replace(row, id, "term_other", 1))}},
+		{"moved workspace", []fakeStep{running, list(strings.Replace(row, workspace, "ws_other", 1))}},
+		{"replaced pane", []fakeStep{running, list(strings.Replace(row, pane, "pane_other", 1))}},
+		{"changed name", []fakeStep{running, list(strings.Replace(row, name, "other-worker", 1))}},
+		{"wrong harness", []fakeStep{running, list(strings.Replace(row, "codex", "claude", 1))}},
+		{"mismatched show", []fakeStep{wrongShow}},
+		{"exited with mismatched row", []fakeStep{show(false, "exited", ""), list(strings.Replace(row, pane, "pane_other", 1))}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useFake(t, tc.steps...)
@@ -285,7 +287,7 @@ func TestInspectHarnessState(t *testing.T) {
 		{"interrupted", "done", `[{"app":"codex","state":"idle","status":"done","updated_seq":"8"}]`, "idle", "8", "idle", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			useFake(t, list(listRow(tc.row)), show(true, "running", ""), status(tc.records))
+			useFake(t, show(true, "running", ""), list(listRow(tc.row)), status(tc.records))
 			got, err := Inspect(worker(), false)
 			if err != nil || got.Status != tc.status || got.Kind != tc.kind || got.State != tc.state || got.Sequence != tc.sequence {
 				t.Fatalf("Inspect = %+v, %v", got, err)
@@ -303,10 +305,10 @@ func TestInspectPendingAgentRegistration(t *testing.T) {
 		{"unnamed", strings.Replace(listRow("idle"), `"name":"test-worker"`, `"name":null`, 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			useFake(t, list(tc.row), show(true, "running", ""),
-				list(tc.row), show(true, "running", ""),
+			useFake(t, show(true, "running", ""), list(tc.row),
+				show(true, "running", ""), list(tc.row),
 				fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: `{"text":"Starting"}`},
-				list(tc.row))
+				show(true, "running", ""), list(tc.row))
 			got, err := Inspect(worker(), true)
 			if err != nil || got.Status != "starting" {
 				t.Fatalf("Inspect pending = %+v, %v", got, err)
@@ -323,7 +325,7 @@ func TestInspectPendingAgentRegistration(t *testing.T) {
 
 func TestInspectMissingSelector(t *testing.T) {
 	fault := fakeStep{Exit: 1, Stderr: `{"code":"selector.not_found"}`, Args: []string{"--json", "terminal", id, "show"}}
-	useFake(t, list(""), fault, list(listRow("idle")), show(true, "running", ""),
+	useFake(t, fault, show(true, "running", ""), list(listRow("idle")),
 		fakeStep{Exit: 1, Stdout: `{"code":"resource.not_found"}`, Args: []string{"--json", "terminal", id, "status"}})
 	for _, pending := range []bool{true, false} {
 		if got, err := Inspect(worker(), pending); !errors.Is(err, ErrIdentity) || got.Status != "unknown" {
@@ -333,8 +335,8 @@ func TestInspectMissingSelector(t *testing.T) {
 }
 
 func TestInspectRetainsExitZero(t *testing.T) {
-	useFake(t, list(listRow("ended")), show(false, "exited", `,"exit_status":0`),
-		list(listRow("ended")), show(false, "exited", ""))
+	useFake(t, show(false, "exited", `,"exit_status":0,"exit":{"outcome":{"code":9}}`), list(listRow("ended")),
+		show(false, "exited", ""), list(""))
 	got, err := Inspect(worker(), false)
 	if err != nil || got.Status != "exited" || got.Exit == nil || *got.Exit != 0 {
 		t.Fatalf("Inspect = %+v, %v; want exited with exit 0", got, err)
@@ -346,7 +348,7 @@ func TestInspectRetainsExitZero(t *testing.T) {
 }
 
 func TestReadRejectsMissingText(t *testing.T) {
-	useFake(t, list(listRow("idle")), show(true, "running", ""), status("[]"),
+	useFake(t, show(true, "running", ""), list(listRow("idle")), status("[]"),
 		fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: "{}"})
 	if _, err := Read(worker(), false); err == nil {
 		t.Fatal("Read accepted a response without screen text")
@@ -363,7 +365,7 @@ func TestSecondaryHarnessIdentity(t *testing.T) {
 				start.Args[i] = h
 			}
 		}
-		useFake(t, start, list(strings.Replace(listRow("working"), "codex", h, 1)), show(true, "running", ""),
+		useFake(t, start, show(true, "running", ""), list(strings.Replace(listRow("working"), "codex", h, 1)),
 			status(fmt.Sprintf(`[{"app":%q,"state":"idle","updated_seq":"1"}]`, h)))
 		got, err := Start(name, pane, "tab", dir, h, argv)
 		if err != nil || got.Status != "starting" {

@@ -224,9 +224,6 @@ type agentRow struct {
 	Name      string `json:"name"`
 	Harness   string `json:"harness"`
 	Status    string `json:"status"`
-	Kind      string `json:"kind,omitempty"`
-	State     string `json:"state,omitempty"`
-	Sequence  string `json:"updated_seq,omitempty"`
 	Reply     string `json:"last_reply"`
 }
 
@@ -236,6 +233,11 @@ type terminalRecord struct {
 	Running    *bool  `json:"running"`
 	Lifecycle  string `json:"lifecycle"`
 	ExitStatus *int   `json:"exit_status"`
+	Exit       struct {
+		Outcome struct {
+			Code *int `json:"code"`
+		} `json:"outcome"`
+	} `json:"exit"`
 }
 
 // Inspect reconciles the stored identity with the current agent list and terminal record.
@@ -265,6 +267,13 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	if err := t.validate(); err != nil {
 		return t, errors.Join(ErrIdentity, err)
 	}
+	var record terminalRecord
+	if err := c.readJSON(&record, "terminal", t.ID, "show"); err != nil {
+		return t, err
+	}
+	if record.ID != t.ID || record.Tab != t.Tab {
+		return t, fmt.Errorf("%w: mismatched cmux show record for %q", ErrIdentity, t.ID)
+	}
 	harness := first(t.Harness, "codex")
 	var rows []agentRow
 	if err := c.readJSON(&rows, "terminal", "list", "--agents"); err != nil {
@@ -280,16 +289,9 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 		}
 		row = &rows[i]
 	}
-	if row == nil && !pending || row != nil && (row.Terminal != t.ID || row.Tab != t.Tab || row.Pane != t.Pane ||
+	if row != nil && (row.Terminal != t.ID || row.Tab != t.Tab || row.Pane != t.Pane ||
 		row.Workspace != t.Workspace || row.Harness != harness || row.Name != t.Name && !(pending && row.Name == "")) {
 		return t, fmt.Errorf("%w: no exact agent identity for cmux terminal %q", ErrIdentity, t.ID)
-	}
-	var record terminalRecord
-	if err := c.readJSON(&record, "terminal", t.ID, "show"); err != nil {
-		return t, err
-	}
-	if record.ID != t.ID || record.Tab != t.Tab {
-		return t, fmt.Errorf("%w: mismatched cmux show record for %q", ErrIdentity, t.ID)
 	}
 	if row != nil {
 		t.Reply = row.Reply
@@ -298,8 +300,14 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 		t.Status = "exited"
 		if record.ExitStatus != nil {
 			t.Exit = record.ExitStatus
+		} else if record.Exit.Outcome.Code != nil {
+			t.Exit = record.Exit.Outcome.Code
 		}
 		return t, nil
+	}
+	// cmux can drop an exited agent row while retaining the terminal record.
+	if row == nil && !pending {
+		return t, fmt.Errorf("%w: no exact agent identity for cmux terminal %q", ErrIdentity, t.ID)
 	}
 	if record.Running == nil {
 		return t, fmt.Errorf("cmux show record has no running state for %q", t.ID)
