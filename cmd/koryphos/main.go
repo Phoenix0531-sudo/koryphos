@@ -34,7 +34,9 @@ Worker start accepts invocation settings -harness, -model, -effort, -speed,
 and -concurrency. Prefix any of these with -worker- for a worker override.
 Use init to create .koryphos.toml. User profiles live in $XDG_CONFIG_HOME/koryphos/config.toml
 (default ~/.config/koryphos/config.toml). Use -dry-run to inspect launch settings.
-If the terminal closes before the turn finishes, use worker retire.
+After terminal closure, a plain report requires a finished turn.
+After a verified exit, use worker report -confirm-stopped to report any turn.
+Use worker retire to release a worker without a report.
 Start and send check readiness for up to 60 seconds and return after delivery.
 
 Exit codes

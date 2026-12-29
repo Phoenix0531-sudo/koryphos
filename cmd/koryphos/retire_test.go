@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -209,20 +210,41 @@ func TestReportAfterTerminalCloses(t *testing.T) {
 }
 
 func TestReportAfterTabClosesBeforeTerminalDisappears(t *testing.T) {
-	f := fixture(t, 1)
-	cmuxSendFixture(t, f, 0)
-	terminal := systemTerminal
-	(&fakeClock{}).install(&terminal)
-	mustInvoke(t, terminal, "worker", "start", "run", "task", "-brief", f.brief)
+	for _, closure := range []string{"closed", "missing"} {
+		t.Run(closure, func(t *testing.T) {
+			f := fixture(t, 1)
+			cmuxSendFixture(t, f, 0)
+			terminal := systemTerminal
+			(&fakeClock{}).install(&terminal)
+			terminal.process = func(string) transport.ProcessIdentity { return testProcess }
+			terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return false, nil }
+			mustInvoke(t, terminal, "worker", "start", "run", "task", "-brief", f.brief)
 
-	terminal.inspect = sample{state: "done", seq: "2"}.observe
-	mustInvoke(t, terminal, "worker", "wait", "run", "task")
-	terminal.inspect = transport.Inspect
-	t.Setenv("KORY_CLI_TEST_EXIT_WHEN", "closed")
-	mustInvoke(t, terminal, "worker", "report", "run", "task", "-file", f.brief)
-	task := mustTask(t, "task")
-	if task.State != "reported" || task.Report == "" {
-		t.Fatalf("closed tab lost report: %+v", task)
+			terminal.inspect = sample{state: "done", seq: "2"}.observe
+			mustInvoke(t, terminal, "worker", "wait", "run", "task")
+			terminal.inspect = transport.Inspect
+			t.Setenv("KORY_CLI_TEST_EXIT_WHEN", closure)
+			args := []string{"worker", "report", "run", "task", "-file", f.brief}
+			before := mustTask(t, "task")
+			if code, _, stderr := invoke(terminal, append(args, "-confirm-stopped")...); code != 1 || !strings.Contains(stderr, "terminal not found") {
+				t.Errorf("confirming exit after tab closure = (%d, %q)", code, stderr)
+			}
+			if after := mustTask(t, "task"); !sameSnapshot(after, before) || after.Report != before.Report {
+				t.Errorf("exit confirmation changed task: %+v", after)
+			}
+
+			code, stdout, stderr := invoke(terminal, args...)
+			var output runs.Task
+			if err := json.Unmarshal([]byte(stdout), &output); code != 0 || err != nil || stderr != "" {
+				t.Fatalf("report after tab closure = (%d, %q, %q)", code, stdout, stderr)
+			}
+			for _, task := range []*runs.Task{&output, mustTask(t, "task")} {
+				record, err := recordedTerminal(task)
+				if err != nil || task.State != "reported" || task.Report == "" || record.Status != "unknown" || record.Turn != finished {
+					t.Fatalf("closed tab report = %+v, terminal = %+v (%v)", task, record, err)
+				}
+			}
+		})
 	}
 }
 

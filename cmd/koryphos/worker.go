@@ -186,16 +186,18 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 	if record.Status != "exited" {
 		var observed transport.Terminal
 		observed, inspectErr = c.observe(record)
-		if inspectErr == nil || errors.Is(inspectErr, transport.ErrTerminalMissing) {
-			record = withObservation(record, observed, inspectErr)
-		}
+		record = withObservation(record, observed, inspectErr)
 	}
 	switch {
-	case confirmStopped && record.Status == "exited":
+	case confirmStopped:
+		if inspectErr != nil {
+			return nil, inspectErr
+		}
+		if record.Status != "exited" {
+			return nil, errors.New("recorded terminal has not exited")
+		}
 		record.Dispatch = stopped
-	case confirmStopped && inspectErr == nil:
-		return nil, errors.New("recorded terminal has not exited")
-	case record.Status == "exited" || (!confirmStopped && errors.Is(inspectErr, transport.ErrTerminalMissing)):
+	case record.Status == "exited" || errors.Is(inspectErr, transport.ErrTerminalMissing):
 		if record.Turn != finished {
 			return nil, errors.New("terminal closed without a finished turn. Use worker retire, or after a verified exit check the work and report with -confirm-stopped")
 		}
@@ -216,7 +218,7 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		if err := storeTerminal(task, record); err != nil {
 			return err
 		}
-		if confirmStopped && record.Status == "exited" && task.State == "stale" {
+		if confirmStopped && task.State == "stale" {
 			applyObservation(task, &record, nil)
 			task.Report = report
 			return nil

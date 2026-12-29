@@ -683,6 +683,10 @@ case "$2 $3" in
                     printf '{"id":"term_fixture","running":true,"lifecycle":"running","tab_id":null,"tab_ids":[]}\n'
                     exit 0
                 fi
+				if [ "$KORY_CLI_TEST_EXIT_WHEN" = missing ]; then
+					printf '%s\n' '{"code":"selector.not_found"}' >&2
+					exit 1
+				fi
 				if [ "$KORY_CLI_TEST_EXIT_WHEN" = before ]; then
 					printf '{"id":"term_fixture","tab_id":"tab_fixture","running":false,"lifecycle":"exited","exit":{"outcome":{"code":7,"kind":"exit"}}}\n'
 					exit 0
