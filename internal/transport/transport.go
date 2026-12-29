@@ -325,6 +325,10 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	}
 	if err != nil {
 		t.Status = "unknown"
+		// An unconfirmed timeout cannot prove that cmux refused input.
+		if commandExit(err, 124) || errors.Is(err, context.DeadlineExceeded) {
+			return t, err
+		}
 		if hasErrorCode(out, err, "agent.waiting_for_input") {
 			err = errors.Join(ErrNotSent, err)
 			t.Status = "blocked"

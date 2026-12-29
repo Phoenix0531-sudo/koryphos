@@ -81,10 +81,10 @@ func runFakeStep() (int, error) {
 		return 0, fmt.Errorf("cmux stdin %q, want %q", stdin, step.Stdin)
 	}
 	fmt.Fprint(os.Stdout, step.Stdout)
+	fmt.Fprint(os.Stderr, step.Stderr)
 	if step.Hang {
 		time.Sleep(10 * time.Second)
 	}
-	fmt.Fprint(os.Stderr, step.Stderr)
 	return step.Exit, nil
 }
 
@@ -403,5 +403,23 @@ func TestReceiptBeforeProcessDeadline(t *testing.T) {
 	got, err := Send(worker(), "prompt", time.Millisecond)
 	if !errors.Is(err, ErrSubmitted) || got.ID != id || got.Status != "unknown" {
 		t.Fatalf("receipt lost: %+v %v", got, err)
+	}
+}
+
+func TestConflictingTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		out, diagnostic string
+		hang            bool
+	}{
+		{`{"sent":true,"timed_out":true,"terminal":"term_wrong","status":"working","code":"agent.waiting_for_input"}`, "", false},
+		{"", `{"code":"agent.waiting_for_input"}`, true},
+	} {
+		useFake(t, list(listRow("idle")), show(true, "running", ""), fakeStep{
+			Args: []string{"--json", "terminal", id, "send", "--text", "-", "--wait", "idle", "--timeout", "1ms"}, Stdin: "prompt", Exit: 124,
+			Stdout: tc.out, Stderr: tc.diagnostic, Hang: tc.hang})
+		got, err := Send(worker(), "prompt", time.Millisecond)
+		if err == nil || errors.Is(err, ErrNotSent) || errors.Is(err, ErrSubmitted) || got.Status != "unknown" {
+			t.Errorf("conflicting receipt: status %s, error %v", got.Status, err)
+		}
 	}
 }
