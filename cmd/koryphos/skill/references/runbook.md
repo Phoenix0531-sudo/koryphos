@@ -33,9 +33,9 @@ koryphos status parser-run
 
 Use the original state home and cmux instance. For each uncertain task, verify the terminal, worker and Git checkout against the ledger. Find a worker with no saved terminal ID by name and worktree. Keep reservations until you can account for the worker.
 
-For a lost terminal, check whether the recorded process is still alive. If a brief was submitted but has yet to start, retire refuses at the prompt. Close the tab first and wait for the process to exit. The first retire can fail because the process lives for several more seconds after tab closure. If the terminal is gone and process identity is absent, independently verify the worker stopped before using `-confirm-stopped` with retire.
+For a lost terminal, check whether the recorded process is still alive. If a brief was submitted but has yet to start, retire refuses at the prompt. Check that the worker is not working, close the tab and wait for the process to exit. The first retire can fail because the process lives for several more seconds after tab closure. If the terminal is gone and process identity is absent, independently verify the worker stopped before using `-confirm-stopped` with retire.
 
-Inspect HEAD, the diff and untracked files before replacing a worker. Use the [handoff template](handoff.md). Retire the old task, then start a new one with `-replaces` in the same worktree.
+Inspect HEAD, the diff and untracked files before replacing a worker. Use the [handoff template](handoff.md). Retire the old task, then start a new one with `-replaces` in the same worktree. Skip retirement for a reported task. Keep `-reviews` when you replace a reviewer. Use the new task ID in all later commands.
 
 ```sh
 koryphos worker retire parser-run parser -reason "replace stopped worker"
@@ -51,7 +51,13 @@ koryphos worker report parser-run parser
 
 Result waits up to five seconds for a response after a finished Codex or Claude Code turn. Use inspect for OpenCode screen text. Verify the result against the actual work. Report can use a checked file via `-file`. After a verified exit, use `koryphos worker report RUN TASK -file FILE -confirm-stopped` for work the manager checked after an unfinished turn.
 
-Use `-reviews TASK` to link a reviewer to the task. Reuse the objective's existing rounds and decisions. See the [review brief](review-brief.md). Read the rounds, override reasons and accepted commit under `objectives` in status. Verify the report before accepting an exact commit.
+After the report, start the reviewer in the same worktree with read-only access. `-reviews` links it to the task.
+
+```sh
+koryphos worker start parser-run parser-review -reviews parser -tree ../parser -sandbox read-only -brief "$HOME/briefs/review.md"
+```
+
+Reuse the objective's existing rounds and decisions. See the [review brief](review-brief.md). Read the rounds, override reasons and accepted commit under `objectives` in status. Verify the report before accepting an exact commit.
 
 ```sh
 koryphos worker review parser-run parser -revision "$reviewed_sha"

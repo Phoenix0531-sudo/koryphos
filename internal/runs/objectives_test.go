@@ -94,8 +94,12 @@ func TestReviewReplacementAfterLostAttempt(t *testing.T) {
 				return nil
 			})
 			mustReserve(t, r.ID, reviewRequest("other", repo, "implementation"))
-			replacement := reviewRequest("replacement", repo, "implementation")
+			replacement := reviewRequest("replacement", repo, "")
 			replacement.Replaces = "lost"
+			if _, err := Reserve(r.ID, replacement); err == nil || !strings.Contains(err.Error(), "-reviews") {
+				t.Fatalf("replacement reviewer without a target: %v", err)
+			}
+			replacement.Reviews = "implementation"
 			task := mustReserve(t, r.ID, replacement)
 			if task.Reviews != "implementation" || task.Replaces != r.ID+"/lost" || task.Objective != r.ID+"/implementation" {
 				t.Fatalf("replacement reviewer = %+v", task)

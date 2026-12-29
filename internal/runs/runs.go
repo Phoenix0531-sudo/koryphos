@@ -81,7 +81,7 @@ func (r *Run) reserve(request Reservation) error {
 	if len(config) > 0 && !json.Valid(config) {
 		return fmt.Errorf("invalid JSON configuration for task %q", id)
 	}
-	replaces, inheritedObjective, handoff, err := r.readHandoff(request.Replaces)
+	replaces, inheritedObjective, handoff, err := r.readHandoff(request.Replaces, request.Reviews)
 	if err != nil {
 		return err
 	}

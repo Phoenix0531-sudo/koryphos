@@ -15,10 +15,10 @@ Read the exit code with the saved task state, delivery (`terminal.dispatch`) and
 | 3 or — | `uncertain` | often `sending` or `submitted` | possibly unknown | Submission or terminal evidence could not be verified. | Never resend while the attempt is uncertain. Use inspect and resume to reconcile it. A brief whose submission stays unconfirmed must never be sent again. |
 | 124 | `active` | `submitted` | `not_started` | The brief may be in the input box or waiting to start. | Inspect the terminal. Never resend this brief. |
 | 124 | `active` | `submitted` | `running` | The turn was still running at the deadline. | Use wait again. Never resend this brief. |
-| 0 | `active` | `submitted` | `finished` | Wait confirmed a later completion record or a receipt for this attempt. | Read the stored response, verify the work and record a report. |
+| 0 | `active` | `submitted` | `finished` | Wait confirmed a later completion record or a receipt for this attempt. A task started by an older version has no start point, so its completion record can belong to an earlier turn. | Read the stored response, verify the work and record a report. |
 | 3 | `active` | `submitted` | `error` or `ended` | The harness reported an error or the turn ended without proof of completion. | Inspect the work before reporting or giving a new instruction. |
 | 3 or — | `failed` | `stopped` or prior delivery | — | Launch failed or the terminal exited. | Inspect the work. Use the verified-exit procedure or retire before replacement. |
-| — | `reported` | — | — | The ledger has a report. | Verify the work and review the exact commit when ready to accept it. |
+| — | `reported` | — | — | The ledger has a report. The slot and worktree are free, and the task takes no more follow-ups. | Verify the work and review the exact commit when ready to accept it. |
 | — | `reviewed` | — | — | A manager accepted a commit. | Check that the acceptance is current before using it as a dependency. |
 | — | `stale` | — | — | Git or dependency evidence changed. | Reconcile the repository and dependencies. Keep the saved evidence and use a verified base. |
 | — | `retired` | — | — | The task released its reservation without a report. | Preserve its worktree and use a new task ID for a replacement. |
@@ -47,12 +47,12 @@ koryphos worker retire RUN OLD -reason "replace stopped worker"
 koryphos worker start RUN NEW -replaces OLD -tree DIR -brief FILE
 ```
 
-Wait for retirement before starting the replacement. For a predecessor in another run in the same repository, pass `-replaces RUN/TASK`. The ledger records the predecessor's HEAD and changed and untracked paths. One writer owns a worktree across all runs in the state directory. Read-only Codex workers and Claude Code workers in plan mode can share a worktree with each other.
+Wait for retirement before starting the replacement. A reported task is already released, so start its replacement directly. For a predecessor in another run in the same repository, pass `-replaces RUN/TASK`. The ledger records the predecessor's HEAD and changed and untracked paths. One writer owns a worktree across all runs in the state directory. Read-only Codex workers and Claude Code workers in plan mode can share a worktree with each other.
 
 ## Recover a lost terminal
 
 1. Run resume and check for moved tabs, a changed repository identity or denied cmux access. A missing terminal alone gives no proof of exit.
-2. If the worker has a submitted brief that has yet to start, retirement at the prompt is refused. Close its tab first. Close the tab also when a live worker's submission is unconfirmed. Verify that you have the right tab before closing it.
+2. If the worker has a submitted brief that has yet to start, retirement at the prompt is refused. Close its tab first. If submission is unconfirmed, inspect the terminal and the checkout first, because the worker may already be changing files. Let a working turn finish and save its result. Close the tab only when the worker is not working or a person decided to interrupt it. Verify that you have the right tab before closing it.
 3. Try retire. After closing a cmux tab, the harness process can live for several more seconds. If retire says the recorded process is still alive, wait and try retire again.
 4. If there is no recorded terminal or the terminal is gone and the ledger has no process identity, verify the worker stopped yourself. Then record that confirmation with `koryphos worker retire RUN TASK -reason "verified worker stopped" -confirm-stopped`. If you cannot verify that it stopped, keep its reservation and use a separate worktree for any replacement.
 
@@ -87,9 +87,17 @@ Codex response capture replaces the worker's `notify` setting and is subject to 
 
 ## Run bounded reviews
 
-Start a reviewer with `koryphos worker start RUN REVIEWER -reviews TASK -brief FILE`. Give it the exact commit, acceptance criteria and in-scope sources of input. Use the [review brief](../cmd/koryphos/skill/references/review-brief.md) for the full review and targeted rounds.
+Report the implementation first, so that its worktree is free for the reviewer. Start the reviewer in that worktree with read-only access.
 
-The budget is one full review and up to two targeted reviews per objective. A replacement, new reviewer or new commit carries the same budget. Each reviewer start or follow-up uses a round. A reviewer that fails or retires without reporting frees its latest round. Use `koryphos status RUN` to read `objectives`, including rounds, any override reasons and the accepted commit. If `current` is false, acceptance is out of date. Read `current_error` if Git could not verify it.
+```sh
+koryphos worker start RUN REVIEWER -reviews TASK -tree DIR -sandbox read-only -brief FILE
+```
+
+Without `-tree` the reviewer starts in your present checkout. `-sandbox read-only` is for Codex. Use `-sandbox plan` for Claude Code. To replace a reviewer, add `-replaces OLD` and keep `-reviews TASK`. Further work on a reported task needs a new task with `-replaces TASK`.
+
+Give the reviewer the exact commit, acceptance criteria and in-scope sources of input. Use the [review brief](../cmd/koryphos/skill/references/review-brief.md) for the full review and targeted rounds.
+
+The budget is one full review and up to two targeted reviews per objective. A replacement, new reviewer or new commit carries the same budget. Each reviewer start or follow-up uses a round. A reviewer that fails or retires without reporting frees its latest round. Use `koryphos status RUN` to read `objectives`, including rounds, any override reasons and the accepted commit. If `objectives_error` appears instead, another run in the state directory could not be read. Repair or restore that run before you rely on the rounds. If `current` is false, acceptance is out of date. Read `current_error` if Git could not verify it.
 
 The manager decides on each finding before remediation. Give targeted reviewers the original findings, the fix diff, affected behavior, criteria and earlier decisions. If a second finding has the same root cause, change the rule behind both findings. If real blockers remain at the budget, keep the verdict at changes required. Simplify the change, narrow scope or escalate. Record a reason with `-over-budget` on a reviewer start or follow-up for any extra round.
 
