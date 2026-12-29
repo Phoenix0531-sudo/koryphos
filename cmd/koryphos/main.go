@@ -27,13 +27,14 @@ koryphos worker wait RUN TASK [-timeout 30s]
 koryphos worker inspect RUN TASK
 koryphos worker report RUN TASK -file FILE [-confirm-stopped]
 koryphos worker review RUN TASK -revision SHA
+koryphos worker retire RUN TASK -reason TEXT [-confirm-stopped]
 
 Worker start accepts invocation settings -harness, -model, -effort, -speed,
 -account, -sandbox, -skill, -workflow, -mode, -placement, -native-profile
 and -concurrency. Prefix any of these with -worker- for a worker override.
 Use init to create .koryphos.toml. User profiles live in $XDG_CONFIG_HOME/koryphos/config.toml
 (default ~/.config/koryphos/config.toml). Use -dry-run to inspect launch settings.
-After an unconfirmed send, report -confirm-stopped requires a verified terminal exit.
+If the terminal closes before the turn finishes, use worker retire.
 Start and send check readiness for up to 60 seconds and return after delivery.
 
 Exit codes

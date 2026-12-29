@@ -262,11 +262,12 @@ func checkConcurrentSend(t *testing.T, timeout bool) {
 		observed.Status = "exited"
 		return observed, nil
 	}
-	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+	requireCLIError(t, f.terminal, "worker retire", "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+	mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "verified exit")
 	task = mustTask(t, "task")
 	record, err = recordedTerminal(task)
-	if err != nil || record.Status != "exited" || record.Dispatch != stopped || task.State != "reported" {
-		t.Fatalf("verified stop did not preserve exit and report: %+v, %+v (%v)", record, task, err)
+	if err != nil || record.Dispatch != sending || task.State != "retired" || task.Report != "" {
+		t.Fatalf("retirement lost submission evidence or added a report: %+v, %+v (%v)", record, task, err)
 	}
 	checkWorkerResult(t, f.terminal, 3, "replacement", "dialog", "worker", "start", "run", "replacement", "-brief", f.brief, "-tree", other)
 }
@@ -381,10 +382,11 @@ func checkStaleWorkerExit(t *testing.T, timeout bool) {
 			return transport.Terminal{}, errors.New("terminal is gone")
 		}
 		mustInvoke(t, f.terminal, "resume", "run")
-		mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+		requireCLIError(t, f.terminal, "worker retire", "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+		mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "verified exit")
 		task = mustTask(t, "task")
-		if task.State != "stale" || task.StaleReason != before.StaleReason || task.Report == "" {
-			t.Fatalf("confirming a stale worker's stop lost Git evidence or the report: %+v", task)
+		if task.State != "retired" || task.StaleReason != before.StaleReason || task.Report != "" {
+			t.Fatalf("retiring a stale worker changed its Git or report evidence: %+v", task)
 		}
 	}
 	checkWorkerResult(t, f.terminal, 3, "replacement", "dialog", "worker", "start", "run", "replacement", "-brief", f.brief)
@@ -398,6 +400,8 @@ func TestResumeDoesNotReopenFailedWorker(t *testing.T) {
 		return observed, nil
 	}
 	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief)
+	f.terminal.inspect = doneTerminal
+	mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
 	f.terminal.inspect = func(observed transport.Terminal, _ bool) (transport.Terminal, error) {
 		code := 7
 		observed.Status, observed.Exit = "exited", &code
@@ -573,8 +577,9 @@ func TestCmuxCommandFixture(t *testing.T) {
 		if code, _, stderr := invoke(replacement, "worker", "start", "run", "replacement", "-brief", f.brief, "-tree", other); code != 3 {
 			t.Errorf("preflight exit kept the slot: (%d, %q)", code, stderr)
 		}
-		mustInvoke(t, systemTerminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
-		mustInvoke(t, systemTerminal, "worker", "report", "run", "task", "-file", f.brief)
+		requireCLIError(t, systemTerminal, "worker retire", "worker", "report", "run", "task", "-file", f.brief)
+		requireCLIError(t, systemTerminal, "worker retire", "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+		mustInvoke(t, systemTerminal, "worker", "retire", "run", "task", "-reason", "exited before sending")
 	})
 }
 

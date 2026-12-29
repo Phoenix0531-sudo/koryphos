@@ -16,16 +16,19 @@ import (
 )
 
 type terminalAPI struct {
-	doctor  func() (string, error)
-	start   func(string, string, string, string, string, []string) (transport.Terminal, error)
-	inspect func(transport.Terminal, bool) (transport.Terminal, error)
-	send    func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
-	now     func() time.Time
-	sleep   func(time.Duration)
-	read    func(transport.Terminal, bool) (string, error)
+	process     func(string) transport.ProcessIdentity
+	processGone func(transport.ProcessIdentity) (bool, error)
+	doctor      func() (string, error)
+	start       func(string, string, string, string, string, []string) (transport.Terminal, error)
+	inspect     func(transport.Terminal, bool) (transport.Terminal, error)
+	send        func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
+	now         func() time.Time
+	sleep       func(time.Duration)
+	read        func(transport.Terminal, bool) (string, error)
 }
 
 var systemTerminal = terminalAPI{
+	process: transport.TerminalProcess, processGone: transport.ProcessIdentity.Gone,
 	doctor: transport.Doctor, start: transport.Start, inspect: transport.Inspect,
 	send: transport.Send, read: transport.Read, now: time.Now, sleep: time.Sleep,
 }
@@ -52,6 +55,7 @@ const (
 
 type terminalRecord struct {
 	transport.Terminal
+	transport.ProcessIdentity
 	Dispatch         string `json:"dispatch,omitempty"`
 	Turn             string `json:"turn,omitempty"`
 	BaselineState    string `json:"baseline_state,omitempty"`
@@ -121,7 +125,11 @@ func (c cli) observe(record terminalRecord) (transport.Terminal, error) {
 	return observed, verifyTerminal(record.Terminal, observed, err)
 }
 
-func recordLaunch(runID, taskID string, terminal transport.Terminal, launchErr error) (*runs.Task, error) {
+func (c cli) recordLaunch(runID, taskID string, terminal transport.Terminal, launchErr error) (*runs.Task, error) {
+	record := terminalRecord{Terminal: terminal, Dispatch: pending, Turn: notStarted}
+	if terminal.ID != "" && c.terminal.process != nil {
+		record.ProcessIdentity = c.terminal.process(terminal.ID)
+	}
 	return updateTask(runID, taskID, func(task *runs.Task) error {
 		if task.State == "retired" {
 			return errors.New("worker retired during launch")
@@ -129,7 +137,6 @@ func recordLaunch(runID, taskID string, terminal transport.Terminal, launchErr e
 		if len(task.Terminal) != 0 {
 			return errors.New("worker already has a recorded terminal")
 		}
-		record := terminalRecord{Terminal: terminal, Dispatch: pending, Turn: notStarted}
 		if task.State == "reserved" || task.State == "uncertain" {
 			switch {
 			case terminal.ID == "":
@@ -406,11 +413,14 @@ func applyObservation(task *runs.Task, record *terminalRecord, observationErr er
 func observationOutcome(record terminalRecord, observationErr error) (state, reason string) {
 	switch {
 	case record.Dispatch == sending || record.Dispatch == "":
-		return "uncertain", "brief submission is unconfirmed. Verify terminal exit before reporting with -confirm-stopped"
+		return "uncertain", "brief submission is unconfirmed. Verify the worker stopped before retiring it"
 	case observationErr != nil:
 		return "uncertain", "cannot confirm terminal state: " + strings.Join(strings.Fields(observationErr.Error()), " ") + ". Run resume to recheck"
 	case record.Status == "exited":
-		return "failed", "terminal exited. Inspect the work and report the verified outcome"
+		if record.Turn == finished {
+			return "failed", "terminal exited after the turn finished. Inspect the work and report the outcome"
+		}
+		return "failed", "terminal exited before the turn finished. Use worker retire"
 	case record.Status == "unknown" || record.Status == "":
 		return "uncertain", "terminal state is unknown. Run worker inspect or resume"
 	case record.Status == "blocked":

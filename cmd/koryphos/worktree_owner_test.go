@@ -78,7 +78,7 @@ func TestLateDispatchWritesPreserveRetiredWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := mustTask(t, "original")
-	if _, err := recordLaunch("run", "original", late.Terminal, nil); err == nil {
+	if _, err := (cli{}).recordLaunch("run", "original", late.Terminal, nil); err == nil {
 		t.Error("recorded a late launch on a retired task")
 	}
 	if after := mustTask(t, "original"); !sameSnapshot(after, before) {

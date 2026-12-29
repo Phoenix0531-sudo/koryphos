@@ -253,6 +253,9 @@ func Inspect(t Terminal, pending bool) (Terminal, error) {
 // ErrIdentity marks an identity failure that polling cannot safely retry.
 var ErrIdentity = errors.New("terminal identity could not be verified")
 
+// ErrTerminalMissing means cmux could not find the terminal itself.
+var ErrTerminalMissing = errors.New("terminal not found")
+
 type programStatus struct {
 	App      string `json:"app"`
 	ID       string `json:"id"`
@@ -269,6 +272,10 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	}
 	var record terminalRecord
 	if err := c.readJSON(&record, "terminal", t.ID, "show"); err != nil {
+		var exit *exec.ExitError
+		if errors.Is(err, ErrIdentity) && errors.As(err, &exit) && exit.Exited() {
+			err = fmt.Errorf("%w: %w", ErrTerminalMissing, err)
+		}
 		return t, err
 	}
 	if record.ID != t.ID || record.Tab != t.Tab {

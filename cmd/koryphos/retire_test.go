@@ -1,0 +1,244 @@
+package main
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/curedbylethe/koryphos/internal/runs"
+	"github.com/curedbylethe/koryphos/internal/transport"
+)
+
+var testProcess = transport.ProcessIdentity{PID: 123, StartTime: "Tue Dec 29 11:52:29 2026"}
+
+func TestLaunchRecordsProcessIdentity(t *testing.T) {
+	for _, process := range []transport.ProcessIdentity{testProcess, {}} {
+		name := "recorded"
+		if process.PID == 0 {
+			name = "unavailable"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := fixture(t, 1)
+			f.terminal.start = blockedTestWorker
+			f.terminal.process = func(id string) transport.ProcessIdentity {
+				if id != workerName("run", "task") {
+					t.Fatalf("process lookup for %q", id)
+				}
+				return process
+			}
+			checkWorkerResult(t, f.terminal, 3, "task", "dialog", "worker", "start", "run", "task", "-brief", f.brief)
+			task := mustTask(t, "task")
+			record, err := recordedTerminal(task)
+			if err != nil || record.ProcessIdentity != process {
+				t.Fatalf("recorded process = %+v, %v", record.ProcessIdentity, err)
+			}
+			if process.PID == 0 && (strings.Contains(string(task.Terminal), `"pid"`) || strings.Contains(string(task.Terminal), `"process_start"`)) {
+				t.Fatalf("unavailable process stored as %s", task.Terminal)
+			}
+		})
+	}
+}
+
+func TestRetireEvidence(t *testing.T) {
+	missing := sample{err: transport.ErrTerminalMissing}
+	prompt := sample{state: "idle", seq: "11"}
+	startup := sample{status: "blocked", kind: "startup/trust", seq: "10"}
+	for _, tc := range []struct {
+		name, dispatch, stored, refusal            string
+		observed                                   sample
+		process, gone, psFailed, confirm, usedFlag bool
+		wantInspect, wantProcess                   bool
+	}{
+		{name: "ledger exit takes precedence", dispatch: sending, stored: "exited", process: true, confirm: true},
+		{name: "cmux exit takes precedence", dispatch: sending, observed: sample{status: "exited"}, process: true, wantInspect: true},
+		{name: "gone process after closing", dispatch: submitted, observed: missing, process: true, gone: true, wantInspect: true, wantProcess: true},
+		{name: "gone process with unclear submission", dispatch: sending, observed: prompt, process: true, gone: true, wantInspect: true, wantProcess: true},
+		{name: "prompt with a live process", dispatch: submitted, observed: prompt, process: true, confirm: true, wantInspect: true, wantProcess: true},
+		{name: "prompt with pending brief", dispatch: pending, observed: prompt, wantInspect: true},
+		{name: "startup dialog with pending brief", dispatch: pending, observed: startup, wantInspect: true},
+		{name: "startup dialog with a previously submitted brief", dispatch: submitted, observed: startup, wantInspect: true},
+		{name: "old ledger explicit confirmation", dispatch: sending, observed: missing, confirm: true, usedFlag: true, wantInspect: true},
+		{name: "old ledger needs confirmation", dispatch: submitted, observed: missing, refusal: "-confirm-stopped", wantInspect: true},
+		{name: "no recorded terminal confirmed", confirm: true, usedFlag: true},
+		{name: "no recorded terminal unconfirmed", refusal: "no recorded terminal"},
+		{name: "process outlives terminal", dispatch: submitted, observed: missing, process: true, confirm: true, refusal: "process PID 123 is still alive", wantInspect: true, wantProcess: true},
+		{name: "failed process check", dispatch: submitted, observed: missing, process: true, psFailed: true, confirm: true, refusal: "process could not be checked", wantInspect: true, wantProcess: true},
+		{name: "working with pending brief", dispatch: pending, observed: sample{state: "working"}, confirm: true, refusal: "still working", wantInspect: true},
+		{name: "dialog during a turn", dispatch: submitted, observed: sample{status: "blocked", state: "working", seq: "11", kind: "question"}, refusal: "dialog in the middle of a turn", confirm: true, wantInspect: true},
+		{name: "startup dialog with a running turn", dispatch: submitted, observed: sample{status: "blocked", state: "working", seq: "11", kind: "startup/hooks"}, refusal: "dialog in the middle of a turn", wantInspect: true},
+		{name: "unclear submission at prompt", dispatch: sending, observed: prompt, confirm: true, refusal: "submission is unconfirmed", wantInspect: true},
+		{name: "unverified terminal", dispatch: pending, observed: sample{err: transport.ErrIdentity}, confirm: true, refusal: "cannot verify terminal", wantInspect: true},
+		{name: "harness still starting", dispatch: pending, observed: sample{status: "starting"}, confirm: true, refusal: "worker is starting", wantInspect: true},
+		{name: "unknown turn at prompt", dispatch: submitted, observed: sample{state: "idle", seq: "9"}, refusal: "turn could not be verified", wantInspect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixture(t, 1)
+			if _, err := runs.Reserve("run", runs.Reservation{ID: "task", Tree: f.repo, Brief: "work"}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.dispatch != "" {
+				if _, err := updateTask("run", "task", func(task *runs.Task) error {
+					record := terminalRecord{
+						Terminal: transport.Terminal{ID: "term_test", Status: tc.stored},
+						Dispatch: tc.dispatch, Turn: notStarted, BaselineState: "idle", BaselineSequence: "10",
+					}
+					if tc.process {
+						record.ProcessIdentity = testProcess
+					}
+					return storeTerminal(task, record)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			inspected, checked := false, false
+			f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+				inspected = true
+				return tc.observed.observe(terminal, pending)
+			}
+			f.terminal.processGone = func(process transport.ProcessIdentity) (bool, error) {
+				checked = true
+				if process != testProcess {
+					t.Fatalf("checked process %+v", process)
+				}
+				if tc.psFailed {
+					return false, errors.New("ps failed")
+				}
+				return tc.gone, nil
+			}
+			before := mustTask(t, "task")
+			args := []string{"worker", "retire", "run", "task", "-reason", "release worker"}
+			if tc.confirm {
+				args = append(args, "-confirm-stopped")
+			}
+			if tc.refusal == "" {
+				mustInvoke(t, f.terminal, args...)
+				got := mustTask(t, "task")
+				want := "release worker"
+				if tc.usedFlag {
+					want += " (manager confirmed worker stopped)"
+				}
+				if got.State != "retired" || got.Blocker != want || !sameJSON(got.Terminal, before.Terminal) || got.Brief != before.Brief {
+					t.Fatalf("retired task = %+v", got)
+				}
+			} else {
+				requireCLIError(t, f.terminal, tc.refusal, args...)
+				if got := mustTask(t, "task"); !sameSnapshot(got, before) {
+					t.Fatalf("refusal changed task: %+v", got)
+				}
+			}
+			if inspected != tc.wantInspect || checked != tc.wantProcess {
+				t.Fatalf("inspect = %t, process = %t; want %t, %t", inspected, checked, tc.wantInspect, tc.wantProcess)
+			}
+		})
+	}
+}
+
+func TestReportAfterTerminalCloses(t *testing.T) {
+	for _, stage := range []string{"unfinished", "finished", "reported", "reviewed"} {
+		t.Run(stage, func(t *testing.T) {
+			f := submittedFixture(t)
+			f.terminal.inspect = sample{state: "working", seq: "11"}.observe
+			if stage != "unfinished" {
+				f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+				mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+			}
+			report := []string{"worker", "report", "run", "task", "-file", f.brief}
+			if stage == "reported" || stage == "reviewed" {
+				mustInvoke(t, f.terminal, report...)
+			}
+			if stage == "reviewed" {
+				mustInvoke(t, f.terminal, "worker", "review", "run", "task", "-revision", f.revision)
+			}
+			f.terminal.inspect = sample{err: transport.ErrTerminalMissing}.observe
+			mustInvoke(t, f.terminal, "resume", "run")
+			switch stage {
+			case "unfinished":
+				requireCLIError(t, f.terminal, "worker retire", report...)
+				requireCLIError(t, f.terminal, "worker retire", append(report, "-confirm-stopped")...)
+				mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "tab closed", "-confirm-stopped")
+			case "finished", "reported":
+				mustInvoke(t, f.terminal, report...)
+				if task := mustTask(t, "task"); task.State != "reported" || task.Report == "" {
+					t.Fatalf("closed terminal lost report: %+v", task)
+				}
+				requireCLIError(t, f.terminal, "state reported", "worker", "retire", "run", "task", "-reason", "closed")
+			case "reviewed":
+				if task := mustTask(t, "task"); task.State != "reviewed" || task.Reviewed != f.revision || task.Report == "" {
+					t.Fatalf("closed terminal invalidated review: %+v", task)
+				}
+				requireCLIError(t, f.terminal, "state reviewed", "worker", "retire", "run", "task", "-reason", "closed")
+			}
+		})
+	}
+}
+
+func TestRetireAfterInterruptedDispatchStartsReplacement(t *testing.T) {
+	f := submittedFixture(t)
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		record, err := recordedTerminal(task)
+		if err != nil {
+			return err
+		}
+		record.Dispatch = sending
+		record.ProcessIdentity = testProcess
+		return storeTerminal(task, record)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.terminal.inspect = sample{err: transport.ErrTerminalMissing}.observe
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return true, nil }
+	mustInvoke(t, f.terminal, "resume", "run")
+	mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "worker stopped")
+	f.terminal.start = blockedTestWorker
+	checkWorkerResult(t, f.terminal, 3, "next", "dialog", "worker", "start", "run", "next", "-brief", f.brief, "-replaces", "task")
+	task := mustTask(t, "next")
+	if task.Replaces != "run/task" || task.Handoff == nil || task.Handoff.Head != f.revision {
+		t.Fatalf("replacement lost handoff: %+v", task)
+	}
+}
+
+func TestConcurrentRetireChecksSnapshot(t *testing.T) {
+	f := submittedFixture(t)
+	observing, release := make(chan struct{}, 2), make(chan struct{})
+	f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+		observing <- struct{}{}
+		<-release
+		return sample{status: "exited"}.observe(terminal, pending)
+	}
+	type result struct {
+		code   int
+		stderr string
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			code, _, stderr := invoke(f.terminal, "worker", "retire", "run", "task", "-reason", "closed")
+			results <- result{code, stderr}
+		}()
+	}
+	for range 2 {
+		select {
+		case <-observing:
+		case unexpected := <-results:
+			close(release)
+			t.Fatalf("retire returned before checking terminal: %+v", unexpected)
+		}
+	}
+	close(release)
+	a, b := <-results, <-results
+	if a.code != 0 {
+		a, b = b, a
+	}
+	if a.code != 0 || b.code != 1 || !strings.Contains(b.stderr, "worker changed while verifying retirement eligibility") {
+		t.Fatalf("parallel retire results = %+v, %+v", a, b)
+	}
+	requireCLIError(t, f.terminal, "state retired", "worker", "retire", "run", "task", "-reason", "again")
+	requireCLIError(t, f.terminal, "-reason is required", "worker", "retire", "run", "task", "-reason", " ")
+}
+
+func requireCLIError(t *testing.T, terminal terminalAPI, want string, args ...string) {
+	t.Helper()
+	if code, _, stderr := invoke(terminal, args...); code != 1 || !strings.Contains(stderr, want) {
+		t.Fatalf("%v = (%d, %q), want command error containing %q", args, code, stderr, want)
+	}
+}

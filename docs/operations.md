@@ -50,6 +50,8 @@ Secondary harness control depends on Nightly recognizing the selected harness an
 
 ## Confirming interrupted work
 
-Run `worker wait RUN TASK` before reporting a long job. A send receipt confirms delivery. Use the turn to check progress. If dispatch remains `sending` after an interrupted command, do not assume an idle prompt proves submission. Preserve the output and resolve the worker manually. For an unconfirmed submission, `worker report RUN TASK -file FILE -confirm-stopped` requires verified terminal exit. If identity cannot be verified, keep the reservation while you reconcile the worker. Use a separate worktree if you start a replacement in the meantime.
+Run `worker wait RUN TASK` before reporting a long job. A finished turn recorded in the ledger can be reported after the terminal closes. Use `worker retire RUN TASK -reason TEXT` when the terminal closes before the turn finishes.
+
+Retirement frees the slot and worktree after a verified exit, when the recorded process is gone, or at a verified prompt or startup dialog with no running turn. An unconfirmed submission can still start from a live prompt, so first verify the worker stopped. If the terminal is missing and there is no recorded process identity, or no terminal was recorded, verify the worker stopped and pass `-confirm-stopped` to record your confirmation. A worker process may stay alive after its tab closes. Koryphos leaves terminals and processes running and tracks only the recorded process.
 
 Use Git with `git show-ref --exists` support to distinguish deleted branch refs from inconclusive Git failures. On an inconclusive probe, restore Git and repository access and repeat resume.
