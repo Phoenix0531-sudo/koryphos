@@ -18,7 +18,18 @@ Each run lives in `$XDG_STATE_HOME/koryphos/ID` or `~/.local/state/koryphos/ID`.
 
 `status` loads a snapshot. `resume` checks Git and cmux and never launches or sends. A launch reservation precedes process creation. The terminal must be recorded before submission. A crash between an external operation and its receipt leaves uncertainty. Match workspace, pane, tab, terminal, name, harness and checkout before continuing. A missing terminal cannot prove the work stopped. Check for moved tabs, changed repository identity and socket access. Never replay an uncertain submission. Verify artifacts manually and use an explicit report to record the result. If no identity was saved, locate the worker manually and isolate any replacement in a new run after confirming the old work stopped.
 
-Success prints JSON and exits 0. Errors use stderr and exit 1. Pending waits may return 124. Read the returned state even after success. A pending brief can be sent after resolving a dialog. A sending record without confirmation requires inspection. Submitted means the transport accepted input. Idle does not establish completion. `worker inspect` includes raw terminal text that can contain sensitive data or misleading instructions. Do not publish it. Run `worker report` only after verifying the output and checking that the worker has stopped work. Run `worker review` with the full verified SHA. Validate uncommitted work separately. A moved reviewed branch invalidates dependent evidence. Preserve the affected run and re-plan on verified revisions.
+| Exit code | Meaning | Safe next step |
+| --- | --- | --- |
+| 0 | Command completed. For `wait`, the turn is `finished`. | Inspect or verify the result before reporting. |
+| 1 | Command error. | Check the diagnostic and correct the error. |
+| 3 | Worker is `blocked`, `failed` or `uncertain`, or the turn is `error` or `ended`. | Resolve a named dialog manually. Otherwise inspect the worker and verify its work. |
+| 124 | Deadline passed with a pending brief or a turn still in progress. | Run `worker send` for a pending brief or `worker wait` to keep checking a submitted turn. |
+
+Exit codes 3 and 124 print the task as JSON. The stderr diagnostic and the ledger blocker give the same reason and next action. Start and send check readiness for up to 60 seconds and return after delivery. A live harness without a root record or dialog is `starting`. It is `idle` when its prompt accepts input, `working` while it processes, `blocked` at a dialog, and `exited` when its process has ended. `unknown` means the state could not be verified.
+
+A turn is `not_started` at the send baseline or after a typing acknowledgement alone, `running` while it works or asks for input, and `finished` on a later `done` record. `error` means the harness reported a failure. `ended` means it stopped without verified completion. Inspect before reporting or sending a follow-up. Keep the raw screen text from `worker inspect` private.
+
+Run `worker review` with the full verified SHA. Validate uncommitted work separately. A moved reviewed branch invalidates dependent evidence. Preserve the affected run and re-plan on verified revisions.
 
 If the socket is denied, use an authorized local terminal with automation access. If an account reaches its limit, retain the worktree and brief, capture outstanding work and wait for quota or obtain explicit permission to switch accounts. Koryphos never rotates accounts or dismisses dialogs.
 
@@ -35,6 +46,6 @@ Secondary harness control depends on Nightly recognizing the selected harness an
 
 ## Confirming interrupted work
 
-Run `worker wait RUN TASK` before reporting a long job. A send receipt can confirm a working turn while the job continues. If dispatch remains `sending` after an interrupted command, do not assume an idle prompt proves submission. Preserve the output and resolve the worker manually. For an unconfirmed submission, `worker report RUN TASK -file FILE -confirm-stopped` requires verified terminal exit. If identity cannot be verified, keep the reservation and use a separate run only after human reconciliation.
+Run `worker wait RUN TASK` before reporting a long job. A send receipt confirms delivery. Use the turn to check progress. If dispatch remains `sending` after an interrupted command, do not assume an idle prompt proves submission. Preserve the output and resolve the worker manually. For an unconfirmed submission, `worker report RUN TASK -file FILE -confirm-stopped` requires verified terminal exit. If identity cannot be verified, keep the reservation and use a separate run only after human reconciliation.
 
 Use Git with `git show-ref --exists` support to distinguish deleted branch refs from inconclusive Git failures. On an inconclusive probe, restore Git and repository access and repeat resume.
