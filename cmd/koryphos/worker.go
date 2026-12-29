@@ -149,8 +149,14 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 		return nil, errors.New("expected next attempt on a live task")
 	}
 	for attempt := 1; attempt <= task.Attempt; attempt++ {
-		// A lost brief file must not block further work.
-		if earlier, err := attemptBrief(task, attempt); err == nil && earlier == strings.TrimSpace(brief) {
+		if attempt < task.Attempt && task.Attempts[attempt].Brief == "" {
+			continue // Older versions did not record it.
+		}
+		earlier, err := attemptBrief(task, attempt)
+		if err != nil {
+			return nil, fmt.Errorf("cannot rule out a repeated brief: %w. Use worker retire and start a replacement", err)
+		}
+		if earlier == strings.TrimSpace(brief) {
 			return nil, fmt.Errorf("brief is identical to the brief of attempt %d. Use worker wait to check that attempt, or say in the new brief why the work continues", attempt)
 		}
 	}
