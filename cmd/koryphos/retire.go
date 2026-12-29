@@ -75,7 +75,7 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (bool, err
 		case processErr != nil:
 			return false, fmt.Errorf("terminal is gone but the recorded process could not be checked: %w", processErr)
 		case hasProcess:
-			return false, fmt.Errorf("process PID %d is still alive after its terminal closed", record.PID)
+			return false, fmt.Errorf("process PID %d is still alive. cmux can take several seconds to end the process after the tab closes. Try again shortly", record.PID)
 		case confirmStopped:
 			return true, nil
 		default:

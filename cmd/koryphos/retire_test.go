@@ -172,6 +172,57 @@ func TestReportAfterTerminalCloses(t *testing.T) {
 	}
 }
 
+func TestReportAfterTabClosesBeforeTerminalDisappears(t *testing.T) {
+	f := fixture(t, 1)
+	cmuxSendFixture(t, f, 0)
+	terminal := systemTerminal
+	(&fakeClock{}).install(&terminal)
+	mustInvoke(t, terminal, "worker", "start", "run", "task", "-brief", f.brief)
+
+	terminal.inspect = sample{state: "done", seq: "2"}.observe
+	mustInvoke(t, terminal, "worker", "wait", "run", "task")
+	terminal.inspect = transport.Inspect
+	t.Setenv("KORY_CLI_TEST_EXIT_WHEN", "closed")
+	mustInvoke(t, terminal, "worker", "report", "run", "task", "-file", f.brief)
+	task := mustTask(t, "task")
+	if task.State != "reported" || task.Report == "" {
+		t.Fatalf("closed tab lost report: %+v", task)
+	}
+}
+
+func TestRetireChecksProcessAfterTabCloses(t *testing.T) {
+	f := fixture(t, 1)
+	cmuxSendFixture(t, f, 0)
+	terminal := systemTerminal
+	(&fakeClock{}).install(&terminal)
+	terminal.process = func(string) transport.ProcessIdentity { return testProcess }
+	mustInvoke(t, terminal, "worker", "start", "run", "task", "-brief", f.brief)
+
+	t.Setenv("KORY_CLI_TEST_EXIT_WHEN", "closed")
+	calls := 0
+	terminal.processGone = func(process transport.ProcessIdentity) (bool, error) {
+		if process != testProcess {
+			t.Fatalf("checked process %+v", process)
+		}
+		calls++
+		return calls == 2, nil
+	}
+	before := mustTask(t, "task")
+	args := []string{"worker", "retire", "run", "task", "-reason", "closed tab"}
+	code, _, stderr := invoke(terminal, append(args, "-confirm-stopped")...)
+	if code != 1 || !strings.Contains(stderr, "process PID 123 is still alive") ||
+		!strings.Contains(stderr, "cmux can take several seconds to end the process after the tab closes") || !strings.Contains(stderr, "Try again") {
+		t.Fatalf("retire with live PID = (%d, %q)", code, stderr)
+	}
+	if after := mustTask(t, "task"); !sameSnapshot(after, before) {
+		t.Fatalf("refusal changed task: %+v", after)
+	}
+	mustInvoke(t, terminal, args...)
+	if task := mustTask(t, "task"); calls != 2 || task.State != "retired" || task.Blocker != "closed tab" {
+		t.Fatalf("retry after process ended = %+v, %d process checks", task, calls)
+	}
+}
+
 func TestRetireAfterInterruptedDispatchStartsReplacement(t *testing.T) {
 	f := submittedFixture(t)
 	if _, err := updateTask("run", "task", func(task *runs.Task) error {

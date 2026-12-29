@@ -642,6 +642,10 @@ case "$2 $3" in
 	'terminal term_fixture')
 		case "$4" in
 			show)
+                if [ "$KORY_CLI_TEST_EXIT_WHEN" = closed ]; then
+                    printf '{"id":"term_fixture","running":true,"lifecycle":"running","tab_id":null,"tab_ids":[]}\n'
+                    exit 0
+                fi
 				if [ "$KORY_CLI_TEST_EXIT_WHEN" = before ]; then
 					printf '{"id":"term_fixture","tab_id":"tab_fixture","running":false,"lifecycle":"exited","exit":{"outcome":{"code":7,"kind":"exit"}}}\n'
 					exit 0
