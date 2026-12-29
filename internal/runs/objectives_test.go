@@ -300,3 +300,31 @@ exec "$KORY_RUNS_TEST_GIT" "$@"
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	check(false, "fixture dependency Git failure")
 }
+
+func TestObjectiveStatusAfterBranchSwitch(t *testing.T) {
+	repo := testRepo(t)
+	r := testRun(t, repo, 2)
+	task := reserveTask(t, r.ID, "implementation", repo)
+	reviewTask(t, r.ID, task.ID, task.Start)
+	testGit(t, repo, "checkout", "-b", "other")
+	for _, reconciled := range []bool{false, true} {
+		if reconciled {
+			updateRun(t, r.ID, (*Run).Reconcile)
+			testGit(t, repo, "checkout", task.Branch)
+		}
+		r, err := Load(r.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		objectives, err := r.Objectives()
+		if err != nil || len(objectives) != 1 {
+			t.Fatalf("status = %+v, %v", objectives, err)
+		}
+		if current := objectives[0].Current; current == nil || *current {
+			t.Fatalf("reconciled %v: acceptance is current for a changed branch: %+v", reconciled, objectives[0])
+		}
+		if _, err := Reserve(r.ID, Reservation{ID: "dependent", Tree: repo, Deps: []string{task.ID}}); err == nil {
+			t.Fatalf("reconciled %v: dependent work accepted", reconciled)
+		}
+	}
+}
