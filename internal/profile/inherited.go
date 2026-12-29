@@ -12,6 +12,9 @@ func (s Settings) Inherited() []string {
 			fields = append(fields, "effort")
 		}
 	}
+	if harness == "claude" && s.Sandbox == "" {
+		fields = append(fields, "sandbox")
+	}
 	if harness == "codex" {
 		if s.Speed == "" {
 			fields = append(fields, "speed")

@@ -104,7 +104,7 @@ func TestDoctorProfileOutputAndExit(t *testing.T) {
 		}
 		if err := json.Unmarshal([]byte(stdout), &result); code != tt.code || err != nil || strings.Contains(stdout+stderr, "private") ||
 			result.Transport != "fixture transport" || !result.Available["claude"] || result.Profile != "review" || result.Settings.Model != "sonnet" ||
-			!reflect.DeepEqual(result.Inherited, []string{"effort"}) || len(result.Checks) != 5 || result.Checks[1].Status != tt.want {
+			!reflect.DeepEqual(result.Inherited, []string{"effort", "sandbox"}) || len(result.Checks) != 5 || result.Checks[1].Status != tt.want {
 			t.Fatalf("doctor = (%d, %q, %q), parse error %v", code, stdout, stderr, err)
 		}
 	}

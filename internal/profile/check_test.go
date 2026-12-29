@@ -89,19 +89,22 @@ func TestClaudeAndOpenCodeProfileChecks(t *testing.T) {
 	root, _, project := testConfig(t)
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
-	for _, tt := range []struct{ answer, exit, want string }{
-		{`{"loggedIn":true,"email":"private@example.invalid"}`, "0", "ok"},
-		{`{"loggedIn":false,"email":"private@example.invalid"}`, "1", "failed"},
-		{`{"email":"private@example.invalid"}`, "0", "unverified"},
+	for _, tt := range []struct {
+		answer, exit, want, sandbox string
+		inherited                   []string
+	}{
+		{`{"loggedIn":true,"email":"private@example.invalid"}`, "0", "ok", "", []string{"model", "sandbox"}},
+		{`{"loggedIn":false,"email":"private@example.invalid"}`, "1", "failed", "", []string{"model", "sandbox"}},
+		{`{"email":"private@example.invalid"}`, "0", "unverified", "sandbox = 'plan'\n", []string{"model"}},
 	} {
 		writeFile(t, filepath.Join(bin, "claude"), fmt.Sprintf("#!/bin/sh\n[ \"$*\" = 'auth status' ] || exit 99\nprintf '%%s\\n' '%s'\nexit %s\n", tt.answer, tt.exit), 0700)
-		writeFile(t, project, "[profiles.default]\nharness = 'claude'\neffort = 'high'\n", 0600)
+		writeFile(t, project, "[profiles.default]\nharness = 'claude'\neffort = 'high'\n"+tt.sandbox, 0600)
 		result, err := CheckProfile(context.Background(), root, "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		assertChecks(t, result, []string{"ok", tt.want, "unverified", "unverified", "unverified"})
-		if !reflect.DeepEqual(result.Inherited, []string{"model"}) || result.Checks[2].Detail != "inherited from the harness" {
+		if !reflect.DeepEqual(result.Inherited, tt.inherited) || result.Checks[2].Detail != "inherited from the harness" {
 			t.Fatalf("unexpected inheritance: %+v", result)
 		}
 		data, err := json.Marshal(result)
