@@ -109,6 +109,23 @@ func Update(id string, change func(*Run) error) (*Run, error) {
 	return update(id, change, os.Rename)
 }
 
+// UpdateWithStateLock serializes admission decisions that span multiple runs.
+func UpdateWithStateLock(id string, change func(*Run) error) (*Run, error) {
+	dir, err := Dir(id)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRunDir(dir); err != nil {
+		return nil, err
+	}
+	lock, err := lockFile(filepath.Join(filepath.Dir(dir), ".reserve.lock"))
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	return Update(id, change)
+}
+
 func update(id string, change func(*Run) error, rename func(string, string) error) (*Run, error) {
 	dir, err := Dir(id)
 	if err != nil {
@@ -139,6 +156,7 @@ func updateWithLock(id, dir string, change func(*Run) error, rename func(string,
 	for id, task := range r.Tasks {
 		snapshot := *task
 		snapshot.Deps = slices.Clone(task.Deps)
+		snapshot.ExtraRounds = slices.Clone(task.ExtraRounds)
 		snapshot.Config = slices.Clone(task.Config)
 		snapshot.Terminal = slices.Clone(task.Terminal)
 		if task.Handoff != nil {
@@ -206,6 +224,11 @@ func readRun(dir, id string) (*Run, error) {
 	}
 	if err := validateRun(r, id); err != nil {
 		return nil, err
+	}
+	for _, task := range r.Tasks {
+		if task.Objective == "" {
+			task.Objective = id + "/" + task.ID
+		}
 	}
 	return r, nil
 }

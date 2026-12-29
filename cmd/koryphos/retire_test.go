@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/curedbylethe/koryphos/internal/runs"
 	"github.com/curedbylethe/koryphos/internal/transport"
@@ -40,6 +42,7 @@ func TestLaunchRecordsProcessIdentity(t *testing.T) {
 }
 
 func TestRetireEvidence(t *testing.T) {
+	const mayStart = "submitted brief may still start. Close the tab and try again after the worker process ends"
 	missing := sample{err: transport.ErrTerminalMissing}
 	prompt := sample{state: "idle", seq: "11"}
 	startup := sample{status: "blocked", kind: "startup/trust", seq: "10"}
@@ -53,10 +56,12 @@ func TestRetireEvidence(t *testing.T) {
 		{name: "cmux exit takes precedence", dispatch: sending, observed: sample{status: "exited"}, process: true, wantInspect: true},
 		{name: "gone process after closing", dispatch: submitted, observed: missing, process: true, gone: true, wantInspect: true, wantProcess: true},
 		{name: "gone process with unclear submission", dispatch: sending, observed: prompt, process: true, gone: true, wantInspect: true, wantProcess: true},
-		{name: "prompt with a live process", dispatch: submitted, observed: prompt, process: true, confirm: true, wantInspect: true, wantProcess: true},
+		{name: "prompt with a live process after completion", dispatch: submitted, observed: sample{state: "done", seq: "11"}, process: true, confirm: true, wantInspect: true, wantProcess: true},
+		{name: "unchanged submitted baseline", dispatch: submitted, observed: sample{state: "done", seq: "10"}, refusal: mayStart, wantInspect: true},
+		{name: "typing acknowledgement after submission", dispatch: submitted, observed: prompt, process: true, confirm: true, refusal: mayStart, wantInspect: true, wantProcess: true},
 		{name: "prompt with pending brief", dispatch: pending, observed: prompt, wantInspect: true},
 		{name: "startup dialog with pending brief", dispatch: pending, observed: startup, wantInspect: true},
-		{name: "startup dialog with a previously submitted brief", dispatch: submitted, observed: startup, wantInspect: true},
+		{name: "startup dialog with a previously submitted brief", dispatch: submitted, observed: startup, refusal: mayStart, wantInspect: true},
 		{name: "old ledger explicit confirmation", dispatch: sending, observed: missing, confirm: true, usedFlag: true, wantInspect: true},
 		{name: "old ledger needs confirmation", dispatch: submitted, observed: missing, refusal: "-confirm-stopped", wantInspect: true},
 		{name: "no recorded terminal confirmed", confirm: true, usedFlag: true},
@@ -80,7 +85,7 @@ func TestRetireEvidence(t *testing.T) {
 				if _, err := updateTask("run", "task", func(task *runs.Task) error {
 					record := terminalRecord{
 						Terminal: transport.Terminal{ID: "term_test", Status: tc.stored},
-						Dispatch: tc.dispatch, Turn: notStarted, BaselineState: "idle", BaselineSequence: "10",
+						Dispatch: tc.dispatch, Turn: notStarted, BaselineState: "done", BaselineSequence: "10",
 					}
 					if tc.process {
 						record.ProcessIdentity = testProcess
@@ -125,10 +130,72 @@ func TestRetireEvidence(t *testing.T) {
 				if got := mustTask(t, "task"); !sameSnapshot(got, before) {
 					t.Fatalf("refusal changed task: %+v", got)
 				}
+				if tc.refusal == mayStart {
+					if _, err := runs.Reserve("run", runs.Reservation{ID: "next", Tree: f.repo, Brief: "work"}); err == nil || !strings.Contains(err.Error(), `task "task"`) || !strings.Contains(err.Error(), "holds its worktree") {
+						t.Fatalf("reservation after refused retirement: %v", err)
+					}
+				}
 			}
 			if inspected != tc.wantInspect || checked != tc.wantProcess {
 				t.Fatalf("inspect = %t, process = %t; want %t, %t", inspected, checked, tc.wantInspect, tc.wantProcess)
 			}
+		})
+	}
+}
+
+func TestWaitRejectsRetiredWorker(t *testing.T) {
+	for _, dispatch := range []string{pending, submitted} {
+		t.Run(dispatch, func(t *testing.T) {
+			var f testFixture
+			if dispatch == pending {
+				f = fixture(t, 1)
+				f.terminal.start = blockedTestWorker
+				checkWorkerResult(t, f.terminal, 3, "task", "dialog", "worker", "start", "run", "task", "-brief", f.brief)
+				f.terminal.inspect = sample{state: "idle", seq: "11"}.observe
+			} else {
+				f = submittedFixture(t)
+				f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+			}
+			mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "worker stopped")
+			before := mustTask(t, "task")
+			observe := f.terminal.inspect
+			f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+				t.Error("wait inspected a retired worker")
+				return observe(terminal, pending)
+			}
+			requireCLIError(t, f.terminal, `task "task" is retired`, "worker", "wait", "run", "task", "-timeout", "1ns")
+			if after := mustTask(t, "task"); !sameSnapshot(after, before) {
+				t.Fatalf("wait changed retired worker: %+v", after)
+			}
+		})
+	}
+}
+
+func TestWaitRejectsWorkerRetiredWhilePolling(t *testing.T) {
+	for _, during := range []string{"observation", "sleep"} {
+		t.Run(during, func(t *testing.T) {
+			f := submittedFixture(t)
+			clock := &fakeClock{}
+			clock.install(&f.terminal)
+			exited := f.terminal
+			exited.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+				terminal.Status = "exited"
+				return terminal, nil
+			}
+			retire := func() {
+				mustInvoke(t, exited, "worker", "retire", "run", "task", "-reason", "worker exited")
+			}
+			if during == "sleep" {
+				f.terminal.inspect = sample{state: "working", seq: "11"}.observe
+				sleep := f.terminal.sleep
+				f.terminal.sleep = func(d time.Duration) { sleep(d); retire() }
+			} else {
+				f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+					retire()
+					return exited.inspect(terminal, pending)
+				}
+			}
+			requireCLIError(t, f.terminal, `task "task" is retired`, "worker", "wait", "run", "task", "-timeout", "5s")
 		})
 	}
 }
@@ -173,20 +240,41 @@ func TestReportAfterTerminalCloses(t *testing.T) {
 }
 
 func TestReportAfterTabClosesBeforeTerminalDisappears(t *testing.T) {
-	f := fixture(t, 1)
-	cmuxSendFixture(t, f, 0)
-	terminal := systemTerminal
-	(&fakeClock{}).install(&terminal)
-	mustInvoke(t, terminal, "worker", "start", "run", "task", "-brief", f.brief)
+	for _, closure := range []string{"closed", "missing"} {
+		t.Run(closure, func(t *testing.T) {
+			f := fixture(t, 1)
+			cmuxSendFixture(t, f, 0)
+			terminal := systemTerminal
+			(&fakeClock{}).install(&terminal)
+			terminal.process = func(string) transport.ProcessIdentity { return testProcess }
+			terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return false, nil }
+			mustInvoke(t, terminal, "worker", "start", "run", "task", "-brief", f.brief)
 
-	terminal.inspect = sample{state: "done", seq: "2"}.observe
-	mustInvoke(t, terminal, "worker", "wait", "run", "task")
-	terminal.inspect = transport.Inspect
-	t.Setenv("KORY_CLI_TEST_EXIT_WHEN", "closed")
-	mustInvoke(t, terminal, "worker", "report", "run", "task", "-file", f.brief)
-	task := mustTask(t, "task")
-	if task.State != "reported" || task.Report == "" {
-		t.Fatalf("closed tab lost report: %+v", task)
+			terminal.inspect = sample{state: "done", seq: "2"}.observe
+			mustInvoke(t, terminal, "worker", "wait", "run", "task")
+			terminal.inspect = transport.Inspect
+			t.Setenv("KORY_CLI_TEST_EXIT_WHEN", closure)
+			args := []string{"worker", "report", "run", "task", "-file", f.brief}
+			before := mustTask(t, "task")
+			if code, _, stderr := invoke(terminal, append(args, "-confirm-stopped")...); code != 1 || !strings.Contains(stderr, "terminal not found") {
+				t.Errorf("confirming exit after tab closure = (%d, %q)", code, stderr)
+			}
+			if after := mustTask(t, "task"); !sameSnapshot(after, before) || after.Report != before.Report {
+				t.Errorf("exit confirmation changed task: %+v", after)
+			}
+
+			code, stdout, stderr := invoke(terminal, args...)
+			var output runs.Task
+			if err := json.Unmarshal([]byte(stdout), &output); code != 0 || err != nil || stderr != "" {
+				t.Fatalf("report after tab closure = (%d, %q, %q)", code, stdout, stderr)
+			}
+			for _, task := range []*runs.Task{&output, mustTask(t, "task")} {
+				record, err := recordedTerminal(task)
+				if err != nil || task.State != "reported" || task.Report == "" || record.Status != "unknown" || record.Turn != finished {
+					t.Fatalf("closed tab report = %+v, terminal = %+v (%v)", task, record, err)
+				}
+			}
+		})
 	}
 }
 

@@ -71,21 +71,41 @@ func TestHandoffPreservesSourceWorktree(t *testing.T) {
 	}
 	reportTask(t, first.ID, original.ID)
 
+	// Publish a new ledger snapshot while Git captures the handoff.
+	ledger := filepath.Join(first.dir, ledgerName)
+	data, err := os.ReadFile(ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := bytes.Replace(data, []byte(`"objective": "`+original.Objective+`"`),
+		[]byte(`"objective": "another/objective"`), 1)
+	if bytes.Equal(data, updated) {
+		t.Fatal("fixture ledger did not contain the original objective")
+	}
+	replacement := filepath.Join(first.dir, "updated.json")
+	if err := os.WriteFile(replacement, updated, 0600); err != nil {
+		t.Fatal(err)
+	}
 	realGit, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
 	}
 	wrapper := t.TempDir()
 	if err := os.WriteFile(filepath.Join(wrapper, "git"), []byte(`#!/bin/sh
-if [ "$1" = status ] && [ "$GIT_OPTIONAL_LOCKS" != 0 ]; then
-    echo 'handoff Git status must disable optional locks' >&2
-    exit 1
+if [ "$1" = status ]; then
+    if [ "$GIT_OPTIONAL_LOCKS" != 0 ]; then
+        echo 'handoff Git status must disable optional locks' >&2
+        exit 1
+    fi
+    mv "$KORY_RUNS_TEST_UPDATED_LEDGER" "$KORY_RUNS_TEST_LEDGER" || exit 1
 fi
 exec "$KORY_RUNS_TEST_GIT" "$@"
 `), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("KORY_RUNS_TEST_GIT", realGit)
+	t.Setenv("KORY_RUNS_TEST_LEDGER", ledger)
+	t.Setenv("KORY_RUNS_TEST_UPDATED_LEDGER", replacement)
 	t.Setenv("PATH", wrapper+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	ref := first.ID + "/" + original.ID
@@ -98,6 +118,9 @@ exec "$KORY_RUNS_TEST_GIT" "$@"
 		t.Fatal(err)
 	}
 	task := next.Tasks["next"]
+	if task.Objective != original.Objective {
+		t.Fatalf("handoff objective = %q, want %q from the predecessor snapshot", task.Objective, original.Objective)
+	}
 	if task.Replaces != ref || task.Handoff == nil || task.Handoff.Head != head || task.Start == head {
 		t.Fatalf("cross-run handoff = %+v, evidence = %+v", task, task.Handoff)
 	}

@@ -51,6 +51,7 @@ func TestResumePreservesRetiredWorker(t *testing.T) {
 			checkWorkerResult(t, f.terminal, 3, "next", "dialog", "worker", "start", "run", "next", "-brief", f.brief, "-replaces", "original")
 			f.terminal.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
 				if terminal.ID == workerName("run", "original") {
+					t.Error("resume inspected a retired worker")
 					if missing {
 						return terminal, errors.New("terminal missing")
 					}

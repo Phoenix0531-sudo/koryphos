@@ -80,6 +80,9 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		if task == nil {
 			return fmt.Errorf("unknown task %q in run %q", taskID, runID)
 		}
+		if err := rejectRetired(task); err != nil {
+			return err
+		}
 		record, err := recordedTerminal(task)
 		if err != nil {
 			return err

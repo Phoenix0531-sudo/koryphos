@@ -23,8 +23,8 @@ koryphos skill install DIR
 koryphos run create RUN [-limit N]
 koryphos status RUN
 koryphos resume RUN
-koryphos worker start RUN TASK -brief FILE [-tree DIR -profile NAME -after a,b -replaces [RUN/]TASK -pane current -dry-run]
-koryphos worker send RUN TASK -brief FILE [-next N]
+koryphos worker start RUN TASK -brief FILE [-tree DIR -profile NAME -after a,b -replaces [RUN/]TASK -reviews TASK -over-budget REASON -pane current -dry-run]
+koryphos worker send RUN TASK -brief FILE [-next N [-over-budget REASON]]
 koryphos worker wait RUN TASK [-timeout 30s]
 koryphos worker inspect RUN TASK
 koryphos worker result RUN TASK [-attempt N]
@@ -38,7 +38,9 @@ Worker start accepts invocation settings -harness, -model, -effort, -speed,
 and -concurrency. Prefix any of these with -worker- for a worker override.
 Use init to create .koryphos.toml. User profiles live in $XDG_CONFIG_HOME/koryphos/config.toml
 (default ~/.config/koryphos/config.toml). Use -dry-run to inspect launch settings.
-If the terminal closes before the turn finishes, use worker retire.
+After terminal closure, a plain report requires a finished turn.
+After a verified exit, use worker report -confirm-stopped to report any turn.
+Use worker retire to release a worker without a report.
 Start and send check readiness for up to 60 seconds and return after delivery.
 
 Exit codes
@@ -174,7 +176,22 @@ func (c cli) command(args []string) (any, error) {
 			if args[0] == "resume" {
 				return c.resume(args[1])
 			}
-			return runs.Load(args[1])
+			run, err := runs.Load(args[1])
+			if err != nil {
+				return nil, err
+			}
+			objectives, err := run.Objectives()
+			result := struct {
+				*runs.Run
+				Objectives      *[]runs.ObjectiveStatus `json:"objectives,omitempty"`
+				ObjectivesError string                  `json:"objectives_error,omitempty"`
+			}{Run: run}
+			if err != nil {
+				result.ObjectivesError = err.Error()
+			} else {
+				result.Objectives = &objectives
+			}
+			return result, nil
 		}
 	case "worker":
 		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {

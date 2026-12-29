@@ -428,6 +428,9 @@ func observationOutcome(record terminalRecord, observationErr error) (state, rea
 
 func (c cli) wait(runID, taskID string, timeout time.Duration) (*runs.Task, error) {
 	task, err := loadTask(runID, taskID)
+	if err == nil {
+		err = rejectRetired(task)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -442,12 +445,22 @@ func (c cli) wait(runID, taskID string, timeout time.Duration) (*runs.Task, erro
 	return c.pollWorker(runID, task, record, timeout, nil)
 }
 
+func rejectRetired(task *runs.Task) error {
+	if task.State == "retired" {
+		return fmt.Errorf("task %q is retired", task.ID)
+	}
+	return nil
+}
+
 func needsAttention(state string, record terminalRecord) bool {
 	return state == "blocked" || state == "failed" || state == "uncertain" ||
 		record.Dispatch == stopped || record.Turn == ended || record.Turn == turnError
 }
 
 func observedResult(task *runs.Task, err error) (*runs.Task, error) {
+	if err == nil {
+		err = rejectRetired(task)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -472,6 +485,9 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 	failures := 0
 	for {
 		current, err := loadTask(runID, task.ID)
+		if err == nil {
+			err = rejectRetired(current)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -590,6 +606,9 @@ func (c cli) resume(runID string) (*runs.Run, error) {
 	sort.Strings(ids)
 	for _, id := range ids {
 		task := run.Tasks[id]
+		if task.State == "retired" {
+			continue
+		}
 		record, err := recordedTerminal(task)
 		if err != nil {
 			if _, err := markUnrecorded(runID, task); err != nil {

@@ -116,7 +116,7 @@ func TestTurnAttemptAttribution(t *testing.T) {
 	f := submittedFixture(t)
 	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
 	task := mustTask(t, "task")
-	task, err := (cli{terminal: f.terminal}).followUp("run", task, 2, "second brief")
+	task, err := (cli{terminal: f.terminal}).followUp("run", task, 2, "second brief", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -437,7 +437,7 @@ func TestCodexRepeatedBriefAttribution(t *testing.T) {
 	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
 	c := cli{terminal: f.terminal}
 	brief := "secret prompt\n"
-	task, err := c.followUp("run", mustTask(t, "task"), 2, brief)
+	task, err := c.followUp("run", mustTask(t, "task"), 2, brief, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ func TestCodexCompactedBriefAttribution(t *testing.T) {
 	for attempt := 2; attempt <= 3; attempt++ {
 		f.terminal.inspect = sample{state: "done", seq: strconv.Itoa(10 + attempt)}.observe
 		c.terminal = f.terminal
-		task, err := c.followUp("run", mustTask(t, "task"), attempt, "second brief")
+		task, err := c.followUp("run", mustTask(t, "task"), attempt, "second brief", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -576,5 +576,17 @@ func TestTurnReceiverUsesExplicitStateHome(t *testing.T) {
 	}
 	if got := readResult(t); got.Text != "response" {
 		t.Fatalf("result = %+v", got)
+	}
+}
+
+func TestTurnKeepsRetiredWorker(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
+	mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "replaced")
+	before := mustTask(t, "task")
+	payload := codexPayload(t, "session", "late", "late response", "secret prompt")
+	code, _, stderr := invoke(terminalAPI{}, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task", payload)
+	if after := mustTask(t, "task"); code != 0 || !strings.Contains(stderr, "is retired") || !sameSnapshot(after, before) || len(after.Attempts) != 0 {
+		t.Fatalf("late response changed a retired worker: (%d, %q), %+v", code, stderr, after)
 	}
 }
