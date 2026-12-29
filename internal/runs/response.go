@@ -25,16 +25,14 @@ type Response struct {
 	ReceivedAt time.Time `json:"received_at"`
 }
 
-// UpdateResponse outlasts a command that holds the lock while it checks many
-// worktrees, because a lost response cannot be read again.
+// UpdateResponse waits for the run lock without a limit, because a lost response
+// cannot be read again.
 func UpdateResponse(stateHome, id string, change func(*Run) error) error {
 	dir, err := runDir(stateHome, id)
 	if err != nil {
 		return err
 	}
-	_, err = updateWithLock(id, dir, change, os.Rename, func(dir string) (*os.File, error) {
-		return lockRunFor(dir, 30*time.Second)
-	})
+	_, err = updateDir(id, dir, change, os.Rename)
 	return err
 }
 

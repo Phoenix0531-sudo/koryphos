@@ -153,7 +153,8 @@ func submittedAttempt(task *runs.Task, dispatch string) int {
 // matchCodexBriefs returns the newest attempt whose brief the session has
 // received, or 0. The input holds every user message of the session so far, so
 // a brief that several attempts share must appear once for each of them. When
-// the first brief is absent, the harness compacted the history and one is enough.
+// the first brief is absent, the harness compacted the history. Then the oldest
+// attempt with this brief that still waits for its answer gets it.
 func matchCodexBriefs(task *runs.Task, last int, input []string) (int, error) {
 	received := make(map[string]int, len(input))
 	for _, message := range input {
@@ -183,7 +184,15 @@ func matchCodexBriefs(task *runs.Task, last int, input []string) (int, error) {
 			return 0, readErr // The answer may belong to this lost brief.
 		}
 		count := received[briefs[attempt]]
-		if count >= needed[attempt] || compacted && count > 0 {
+		if count >= needed[attempt] {
+			return attempt, nil
+		}
+		if compacted && count > 0 {
+			for older := 1; older < attempt; older++ {
+				if briefs[older] == briefs[attempt] && task.Attempts[older].Response == nil {
+					return older, nil
+				}
+			}
 			return attempt, nil
 		}
 	}
