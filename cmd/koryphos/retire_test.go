@@ -154,7 +154,7 @@ func TestReportAfterTerminalCloses(t *testing.T) {
 			switch stage {
 			case "unfinished":
 				requireCLIError(t, f.terminal, "worker retire", report...)
-				requireCLIError(t, f.terminal, "worker retire", append(report, "-confirm-stopped")...)
+				requireCLIError(t, f.terminal, "terminal not found", append(report, "-confirm-stopped")...)
 				mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "tab closed", "-confirm-stopped")
 			case "finished", "reported":
 				mustInvoke(t, f.terminal, report...)

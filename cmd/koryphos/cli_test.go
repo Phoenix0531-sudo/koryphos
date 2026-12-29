@@ -100,7 +100,7 @@ func TestStartReportReview(t *testing.T) {
 		}
 		return observed, nil
 	}
-	f.terminal.read = func(transport.Terminal, bool) (string, error) { return "MANAGER: DONE", nil }
+	f.terminal.read = func(transport.Terminal) (string, error) { return "MANAGER: DONE", nil }
 	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief,
 		"-model", "invocation-model", "-worker-model", "worker-model", "-skill", "engentic-engineer", "-workflow", "engineer")
 	mustInvoke(t, f.terminal, "worker", "inspect", "run", "task")
@@ -262,12 +262,11 @@ func checkConcurrentSend(t *testing.T, timeout bool) {
 		observed.Status = "exited"
 		return observed, nil
 	}
-	requireCLIError(t, f.terminal, "worker retire", "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
-	mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "verified exit")
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
 	task = mustTask(t, "task")
 	record, err = recordedTerminal(task)
-	if err != nil || record.Dispatch != sending || task.State != "retired" || task.Report != "" {
-		t.Fatalf("retirement lost submission evidence or added a report: %+v, %+v (%v)", record, task, err)
+	if err != nil || record.Status != "exited" || record.Dispatch != stopped || task.State != "reported" {
+		t.Fatalf("verified stop did not preserve exit and report: %+v, %+v (%v)", record, task, err)
 	}
 	checkWorkerResult(t, f.terminal, 3, "replacement", "dialog", "worker", "start", "run", "replacement", "-brief", f.brief, "-tree", other)
 }
@@ -382,11 +381,10 @@ func checkStaleWorkerExit(t *testing.T, timeout bool) {
 			return transport.Terminal{}, errors.New("terminal is gone")
 		}
 		mustInvoke(t, f.terminal, "resume", "run")
-		requireCLIError(t, f.terminal, "worker retire", "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
-		mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "verified exit")
+		mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
 		task = mustTask(t, "task")
-		if task.State != "retired" || task.StaleReason != before.StaleReason || task.Report != "" {
-			t.Fatalf("retiring a stale worker changed its Git or report evidence: %+v", task)
+		if task.State != "stale" || task.StaleReason != before.StaleReason || task.Report == "" {
+			t.Fatalf("confirming a stale worker's stop lost Git evidence or the report: %+v", task)
 		}
 	}
 	checkWorkerResult(t, f.terminal, 3, "replacement", "dialog", "worker", "start", "run", "replacement", "-brief", f.brief)
@@ -566,6 +564,12 @@ func TestCmuxCommandFixture(t *testing.T) {
 		mustInvoke(t, systemTerminal, "resume", "run")
 		task := mustTask(t, "task")
 		record, err := recordedTerminal(task)
+		if !strings.Contains(task.Blocker, "report with -confirm-stopped") {
+			t.Errorf("preflight exit blocker does not tell how to report: %q", task.Blocker)
+		}
+		if code, _, stderr := invoke(systemTerminal, "worker", "report", "run", "task", "-file", f.brief); code != 1 || !strings.Contains(stderr, "-confirm-stopped") {
+			t.Errorf("plain report for preflight exit = (%d, %q)", code, stderr)
+		}
 		if err != nil || task.State != "failed" || record.Dispatch != stopped ||
 			record.Status != "exited" || record.Exit == nil || *record.Exit != 7 {
 			t.Errorf("resume lost preflight exit: %+v (%v)", record, err)
@@ -577,9 +581,11 @@ func TestCmuxCommandFixture(t *testing.T) {
 		if code, _, stderr := invoke(replacement, "worker", "start", "run", "replacement", "-brief", f.brief, "-tree", other); code != 3 {
 			t.Errorf("preflight exit kept the slot: (%d, %q)", code, stderr)
 		}
-		requireCLIError(t, systemTerminal, "worker retire", "worker", "report", "run", "task", "-file", f.brief)
-		requireCLIError(t, systemTerminal, "worker retire", "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
-		mustInvoke(t, systemTerminal, "worker", "retire", "run", "task", "-reason", "exited before sending")
+		mustInvoke(t, systemTerminal, "worker", "report", "run", "task", "-file", f.brief, "-confirm-stopped")
+		record, err = recordedTerminal(mustTask(t, "task"))
+		if err != nil || record.Turn != notStarted {
+			t.Errorf("confirming a preflight exit changed the turn: %+v (%v)", record, err)
+		}
 	})
 }
 
@@ -613,6 +619,37 @@ func TestWaitExitWithoutAgentRow(t *testing.T) {
 	}
 	if data, err := os.ReadFile(file + ".brief"); err != nil || string(data) != "secret prompt\n" {
 		t.Fatalf("submission = %q (%v), want one brief", data, err)
+	}
+}
+
+func TestWaitShowsStructuredQueryFailure(t *testing.T) {
+	f := fixture(t, 1)
+	cmuxSendFixture(t, f, 0)
+	terminal := systemTerminal
+	mustInvoke(t, terminal, "worker", "start", "run", "task", "-brief", f.brief)
+
+	clock := &fakeClock{}
+	clock.install(&terminal)
+	t.Setenv("KORY_CLI_TEST_STATUS_FAILURE", "1")
+	checkWorkerResult(t, terminal, 3, "task", "socket.unavailable: connection refused", "worker", "wait", "run", "task", "-timeout", "10m")
+	if elapsed := clock.time.Sub(time.Time{}); elapsed != 2*time.Second {
+		t.Fatalf("query failures returned after %v, want two poll intervals", elapsed)
+	}
+}
+
+func TestInspectMakesOneObservation(t *testing.T) {
+	f := fixture(t, 1)
+	file := cmuxSendFixture(t, f, 0)
+	mustInvoke(t, systemTerminal, "worker", "start", "run", "task", "-brief", f.brief)
+
+	code, stdout, stderr := invoke(systemTerminal, "worker", "inspect", "run", "task")
+	var result struct{ Screen string }
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(stdout), &result) != nil || result.Screen != "visible worker screen" {
+		t.Fatalf("inspect = (%d, %q, %q)", code, stdout, stderr)
+	}
+	checks, err := os.ReadFile(file + ".name.status")
+	if err != nil || string(checks) != "xx" {
+		t.Fatalf("want one status query per start and inspect, got %q (%v)", checks, err)
 	}
 }
 
@@ -657,11 +694,20 @@ case "$2 $3" in
 				printf '{"id":"term_fixture","tab_id":"tab_fixture","running":true}\n'
 				;;
 			status)
+				printf x >> "$KORY_CLI_TEST_NAME.status"
+				if [ "$KORY_CLI_TEST_STATUS_FAILURE" = 1 ]; then
+					printf '%s\n' '{"code":"socket.unavailable","message":"connection\nrefused"}'
+					exit 1
+				fi
 				if [ -f "$KORY_CLI_TEST_SUBMISSION" ]; then
 					printf '[{"app":"codex","state":"working","updated_seq":"2"}]\n'
 				else
 					printf '[{"app":"codex","state":"idle","updated_seq":"1"}]\n'
 				fi
+				;;
+			screen)
+				[ "$5" = read ] || exit 2
+				printf '%s\n' '{"text":"visible worker screen"}'
 				;;
 			send)
 				/bin/cat >> "$KORY_CLI_TEST_SUBMISSION"
@@ -686,6 +732,7 @@ esac
 	t.Setenv("KORY_CLI_TEST_SUBMISSION", file+".brief")
 	t.Setenv("KORY_CLI_TEST_EXIT", strconv.Itoa(sendCode))
 	t.Setenv("KORY_CLI_TEST_EXIT_WHEN", "")
+	t.Setenv("KORY_CLI_TEST_STATUS_FAILURE", "")
 	return file
 }
 

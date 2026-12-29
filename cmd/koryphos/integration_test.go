@@ -119,9 +119,10 @@ func TestFailedLaunchStaysReserved(t *testing.T) {
 	f := fixture(t, 1)
 	t.Setenv("CMUX_TUI_CLI", filepath.Join(t.TempDir(), "missing"))
 	start := []string{"worker", "start", "run", "failed", "-brief", f.brief}
-	checkWorkerResult(t, systemTerminal, 3, "failed", "Locate the worker", start...)
+	checkWorkerResult(t, systemTerminal, 3, "failed", "locate cmux Nightly", start...)
 	mustInvoke(t, systemTerminal, "resume", "run")
-	if task := mustTask(t, "failed"); task.State != "uncertain" || task.Attempt != 1 {
+	if task := mustTask(t, "failed"); task.State != "uncertain" || task.Attempt != 1 ||
+		!strings.Contains(task.Blocker, "locate cmux Nightly") || !strings.Contains(task.Blocker, "Locate the worker") {
 		t.Fatalf("lost launch reservation %+v", task)
 	}
 	checkWorkerResult(t, systemTerminal, 3, "failed", "Locate the worker",

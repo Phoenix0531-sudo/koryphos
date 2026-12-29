@@ -306,14 +306,13 @@ func TestInspectPendingAgentRegistration(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useFake(t, show(true, "running", ""), list(tc.row),
-				show(true, "running", ""), list(tc.row),
 				fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: `{"text":"Starting"}`},
 				show(true, "running", ""), list(tc.row))
 			got, err := Inspect(worker(), true)
 			if err != nil || got.Status != "starting" {
 				t.Fatalf("Inspect pending = %+v, %v", got, err)
 			}
-			if screen, err := Read(got, true); err != nil || screen != "Starting" {
+			if screen, err := Read(got); err != nil || screen != "Starting" {
 				t.Fatalf("Read pending = %q, %v", screen, err)
 			}
 			if got, err := Inspect(worker(), false); !errors.Is(err, ErrIdentity) {
@@ -389,9 +388,8 @@ func TestInspectRetainsExitZero(t *testing.T) {
 }
 
 func TestReadRejectsMissingText(t *testing.T) {
-	useFake(t, show(true, "running", ""), list(listRow("idle")), status("[]"),
-		fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: "{}"})
-	if _, err := Read(worker(), false); err == nil {
+	useFake(t, fakeStep{Args: []string{"--json", "terminal", id, "screen", "read"}, Stdout: "{}"})
+	if _, err := Read(worker()); err == nil || !strings.Contains(err.Error(), "no text field") {
 		t.Fatal("Read accepted a response without screen text")
 	}
 }
@@ -431,7 +429,8 @@ func TestSendReceiptAndRefusals(t *testing.T) {
 		{"wrong wait", fmt.Sprintf(`{"sent":true,"terminal":%q,"wait":"idle"}`, id), "", 0, false, false},
 		{"receipt and process error", fmt.Sprintf(`{"sent":true,"terminal":%q,"wait":"none"}`, id), "", 1, false, false},
 		{"dialog", "", `{"code":"agent.waiting_for_input"}`, 1, false, true},
-		{"not submitted", `{"code":"send.not_submitted"}`, "", 1, false, true},
+		{"not submitted", `{"code":"send.not_submitted"}`, "", 1, false, false},
+		{"not submitted on stderr", "", `{"code":"send.not_submitted","sent":true,"terminal":"term_fixture"}`, 1, false, false},
 		{"diagnostic only", `{"message":"agent.waiting_for_input"}`, "", 1, false, false},
 		{"timeout", `{"code":"send.not_submitted"}`, "", 124, false, false},
 		{"conflicting receipt", `{"sent":true,"terminal":"term_other","code":"send.not_submitted"}`, "", 1, false, false},

@@ -397,7 +397,7 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	if runErr != nil {
 		var exit *exec.ExitError
 		if errors.As(runErr, &exit) && exit.ExitCode() > 0 && exit.ExitCode() != 124 && !receipt.Sent &&
-			(hasErrorCode(out, runErr, "agent.waiting_for_input") || hasErrorCode(out, runErr, "send.not_submitted")) {
+			hasErrorCode(out, runErr, "agent.waiting_for_input") {
 			return t, fmt.Errorf("%w: %w", ErrNotSent, runErr)
 		}
 		t.Status = "unknown"
@@ -410,14 +410,12 @@ func Send(t Terminal, text string, timeout time.Duration) (Terminal, error) {
 	return t, nil
 }
 
-// Read returns the screen text of a verified terminal, including a retained
-// screen for a worker that is blocked or has exited.
-func Read(t Terminal, pending bool) (string, error) {
-	c, err := nightly()
-	if err != nil {
+// Read returns the screen text using the caller's verified terminal identity.
+func Read(t Terminal) (string, error) {
+	if err := t.validate(); err != nil {
 		return "", err
 	}
-	t, err = c.inspect(t, pending)
+	c, err := nightly()
 	if err != nil {
 		return "", err
 	}
@@ -453,15 +451,15 @@ func (c cli) json(timeout time.Duration, input string, args ...string) ([]byte, 
 }
 
 type cliError struct {
-	cause  error
-	stderr string
+	cause      error
+	diagnostic string
 }
 
 func (e *cliError) Error() string {
-	if e.stderr == "" {
+	if e.diagnostic == "" {
 		return e.cause.Error()
 	}
-	return e.cause.Error() + ": " + e.stderr
+	return e.cause.Error() + ": " + e.diagnostic
 }
 
 func (e *cliError) Unwrap() error { return e.cause }
@@ -481,7 +479,19 @@ func (c cli) run(timeout time.Duration, input string, args ...string) ([]byte, e
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	return out, &cliError{cause: err, stderr: strings.TrimSpace(stderr.String())}
+	diagnostic := strings.TrimSpace(stderr.String())
+	if diagnostic == "" {
+		var response struct{ Code, Message string }
+		if json.Unmarshal(out, &response) == nil {
+			if code := strings.Join(strings.Fields(response.Code), " "); code != "" {
+				diagnostic = fmt.Sprintf("%.128s", code)
+				if message := strings.Join(strings.Fields(response.Message), " "); message != "" {
+					diagnostic += fmt.Sprintf(": %.512s", message)
+				}
+			}
+		}
+	}
+	return out, &cliError{cause: err, diagnostic: diagnostic}
 }
 
 func commandExit(err error, code int) bool {
@@ -493,7 +503,7 @@ func hasErrorCode(out []byte, err error, code string) bool {
 	var response struct{ Code string }
 	var failure *cliError
 	if len(bytes.TrimSpace(out)) == 0 && errors.As(err, &failure) {
-		out = []byte(failure.stderr)
+		out = []byte(failure.diagnostic)
 	}
 	return json.Unmarshal(out, &response) == nil && response.Code == code
 }

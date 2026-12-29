@@ -24,7 +24,7 @@ type terminalAPI struct {
 	send        func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
 	now         func() time.Time
 	sleep       func(time.Duration)
-	read        func(transport.Terminal, bool) (string, error)
+	read        func(transport.Terminal) (string, error)
 }
 
 var systemTerminal = terminalAPI{
@@ -138,11 +138,15 @@ func (c cli) recordLaunch(runID, taskID string, terminal transport.Terminal, lau
 			return errors.New("worker already has a recorded terminal")
 		}
 		if task.State == "reserved" || task.State == "uncertain" {
+			cause := ""
+			if launchErr != nil {
+				cause = ": " + strings.Join(strings.Fields(launchErr.Error()), " ")
+			}
 			switch {
 			case terminal.ID == "":
-				task.State, task.Blocker = "uncertain", "launch did not confirm a terminal. Locate the worker or use a separate worktree for a replacement"
+				task.State, task.Blocker = "uncertain", "launch did not confirm a terminal"+cause+". Locate the worker or use a separate worktree for a replacement"
 			case launchErr != nil:
-				task.State, task.Blocker = "uncertain", "launch returned an error with a terminal identity. Run worker inspect or resume"
+				task.State, task.Blocker = "uncertain", "launch returned an error with a terminal identity"+cause+". Run worker inspect or resume"
 			default:
 				applyObservation(task, &record, nil)
 			}
@@ -173,46 +177,23 @@ func (c cli) dispatch(runID string, task *runs.Task, brief string) (*runs.Task, 
 		return nil, errors.New("brief differs from the reserved brief")
 	}
 
-	deadline := c.terminal.now().Add(readinessTimeout)
-	for {
-		observed, inspectErr := c.observe(record)
-		if inspectErr != nil || observed.Status == "blocked" || observed.Status == "exited" || observed.Status == "unknown" {
-			saved, err := recordObservation(runID, task, record, observed, inspectErr, "")
-			return taskResult(saved, err, attentionExit)
-		}
-		if observed.Status == "idle" && c.terminal.now().Before(deadline) {
-			if _, err := refreshGit(runID); err != nil {
-				return nil, err
-			}
-			if c.terminal.now().Before(deadline) {
-				task, record, err = c.submit(runID, task, record, observed, brief, deadline)
-				if err != nil || record.Dispatch == submitted {
-					return task, err
-				}
-			}
-		}
-
-		if !c.pause(deadline, 500*time.Millisecond) {
-			saved, err := recordObservation(runID, task, record, observed, nil, "brief is pending after the readiness deadline. Run worker send to try again")
-			return taskResult(saved, err, deadlineExit)
-		}
-	}
+	return c.pollWorker(runID, task, record, readinessTimeout, &brief)
 }
 
-func (c cli) submit(runID string, task *runs.Task, record terminalRecord, ready transport.Terminal, brief string, deadline time.Time) (*runs.Task, terminalRecord, error) {
+func (c cli) submit(runID string, task *runs.Task, record terminalRecord, ready transport.Terminal, brief string, deadline time.Time) (*runs.Task, error) {
 	// Commit dispatch intent before the only call that can submit input.
 	record.Terminal, record.Dispatch = ready, sending
 	record.BaselineState, record.BaselineSequence = ready.State, ready.Sequence
 	record.Turn = notStarted
 	claimed, err := updateTask(runID, task.ID, func(current *runs.Task) error {
 		if !sameSnapshot(current, task) {
-			return errors.New("worker changed while waiting for readiness")
+			return errObservationConflict
 		}
 		applyObservation(current, &record, nil)
 		return storeTerminal(current, record)
 	})
 	if err != nil {
-		return nil, record, err
+		return nil, err
 	}
 
 	remaining := deadline.Sub(c.terminal.now())
@@ -231,15 +212,7 @@ func (c cli) submit(runID string, task *runs.Task, record terminalRecord, ready 
 		record.Dispatch = pending
 		record.BaselineState, record.BaselineSequence = "", ""
 	}
-	saved, err := recordSubmission(runID, claimed, record)
-	if err != nil {
-		return nil, record, err
-	}
-	if record.Dispatch == sending {
-		saved, err = taskResult(saved, nil, attentionExit)
-		return saved, record, err
-	}
-	return saved, record, nil
+	return recordSubmission(runID, claimed, record)
 }
 
 func recordSubmission(runID string, claimed *runs.Task, record terminalRecord) (*runs.Task, error) {
@@ -304,11 +277,6 @@ func observeTurn(record *terminalRecord, previous terminalRecord) {
 	switch record.Dispatch {
 	case pending, sending:
 		record.Turn = notStarted
-		return
-	case stopped:
-		if !turnOver(record.Turn) {
-			record.Turn = ended
-		}
 		return
 	case submitted:
 	default:
@@ -420,7 +388,7 @@ func observationOutcome(record terminalRecord, observationErr error) (state, rea
 		if record.Turn == finished {
 			return "failed", "terminal exited after the turn finished. Inspect the work and report the outcome"
 		}
-		return "failed", "terminal exited before the turn finished. Use worker retire"
+		return "failed", "terminal exited before the turn finished. Use worker retire, or verify the work and report with -confirm-stopped"
 	case record.Status == "unknown" || record.Status == "":
 		return "uncertain", "terminal state is unknown. Run worker inspect or resume"
 	case record.Status == "blocked":
@@ -463,10 +431,59 @@ func (c cli) wait(runID, taskID string, timeout time.Duration) (*runs.Task, erro
 		return nil, err
 	}
 
+	return c.pollWorker(runID, task, record, timeout, nil)
+}
+
+func needsAttention(state string, record terminalRecord) bool {
+	return state == "blocked" || state == "failed" || state == "uncertain" ||
+		record.Dispatch == stopped || record.Turn == ended || record.Turn == turnError
+}
+
+func observedResult(task *runs.Task, err error) (*runs.Task, error) {
+	if err != nil {
+		return nil, err
+	}
+	record, err := recordedTerminal(task)
+	if err != nil {
+		return nil, err
+	}
+	state, _ := observationOutcome(record, nil)
+	if needsAttention(task.State, record) || needsAttention(state, record) {
+		return taskResult(task, nil, attentionExit)
+	}
+	return task, nil
+}
+
+func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, timeout time.Duration, brief *string) (*runs.Task, error) {
+	interval := time.Second
+	if brief != nil {
+		interval = 500 * time.Millisecond
+	}
 	deadline := c.terminal.now().Add(timeout)
 	latest := record.Terminal
 	failures := 0
 	for {
+		current, err := loadTask(runID, task.ID)
+		if err != nil {
+			return nil, err
+		}
+		if current.Attempt != task.Attempt {
+			return nil, fmt.Errorf("worker attempt changed from %d to %d while polling", task.Attempt, current.Attempt)
+		}
+		if !sameSnapshot(current, task) {
+			next, err := recordedTerminal(current)
+			if err != nil || !sameTerminal(record.Terminal, next.Terminal) {
+				return nil, errors.New("worker terminal identity changed while polling")
+			}
+			task, record, latest = current, next, next.Terminal
+		}
+		if brief != nil && !mayDispatch(task, record) {
+			if record.Dispatch == stopped && record.Status == "exited" {
+				return observedResult(task, nil)
+			}
+			return nil, errors.New("worker changed while waiting for readiness")
+		}
+
 		lastCheck := !c.terminal.now().Before(deadline)
 		observed := record.Terminal
 		var inspectErr error
@@ -479,28 +496,53 @@ func (c cli) wait(runID, taskID string, timeout time.Duration) (*runs.Task, erro
 			failures++
 		}
 
-		if inspectErr == nil || failures == 3 || errors.Is(inspectErr, transport.ErrIdentity) {
+		if inspectErr == nil || failures >= 3 || errors.Is(inspectErr, transport.ErrIdentity) {
 			next := withObservation(record, observed, inspectErr)
-			switch {
-			case inspectErr != nil || next.Status == "blocked" || next.Status == "exited" || next.Status == "unknown",
-				next.Dispatch == sending || next.Dispatch == "" || next.Dispatch == stopped,
-				next.Dispatch == submitted && (next.Turn == "" || next.Turn == ended || next.Turn == turnError):
-				_, reason := observationOutcome(next, inspectErr)
+			state, reason := observationOutcome(next, inspectErr)
+			if needsAttention(state, next) || (brief == nil && next.Dispatch == submitted && next.Turn == finished) {
 				saved, err := recordObservation(runID, task, record, observed, inspectErr, reason)
-				return taskResult(saved, err, attentionExit)
-			case next.Dispatch == submitted && next.Turn == finished:
-				return recordObservation(runID, task, record, observed, nil, "")
+				if errors.Is(err, errObservationConflict) {
+					continue
+				}
+				return observedResult(saved, err)
+			}
+			if brief != nil && next.Status == "idle" && c.terminal.now().Before(deadline) {
+				if _, err := refreshGit(runID); err != nil {
+					return nil, err
+				}
+				if c.terminal.now().Before(deadline) {
+					saved, err := c.submit(runID, task, record, observed, *brief, deadline)
+					if errors.Is(err, errObservationConflict) {
+						continue
+					}
+					saved, err = observedResult(saved, err)
+					if err != nil {
+						return saved, err
+					}
+					next, err := recordedTerminal(saved)
+					if err != nil || next.Dispatch != pending {
+						return saved, err
+					}
+				}
 			}
 		}
 		if lastCheck {
 			reason := "wait deadline passed. Run worker wait to keep checking the turn"
-			if record.Dispatch == pending {
+			switch {
+			case brief != nil:
+				reason = "brief is pending after the readiness deadline. Run worker send to try again"
+			case record.Dispatch == pending:
 				reason = "wait deadline passed with the brief pending. Run worker send when ready"
+			case withObservation(record, latest, nil).Turn == notStarted:
+				reason = "wait deadline passed with turn not_started. The brief may be in the input box. Run worker inspect and do not send it again"
 			}
 			saved, err := recordObservation(runID, task, record, latest, nil, reason)
+			if errors.Is(err, errObservationConflict) {
+				continue
+			}
 			return taskResult(saved, err, deadlineExit)
 		}
-		c.pause(deadline, time.Second)
+		c.pause(deadline, interval)
 	}
 }
 
@@ -521,7 +563,7 @@ func (c cli) inspect(runID, taskID string) (any, error) {
 	if inspectErr != nil {
 		return nil, inspectErr
 	}
-	screen, err := c.terminal.read(observed, record.Dispatch == pending)
+	screen, err := c.terminal.read(observed)
 	return struct {
 		Task   *runs.Task `json:"task"`
 		Screen string     `json:"screen"`
@@ -559,7 +601,12 @@ func markUnrecorded(runID string, previous *runs.Task) (*runs.Task, error) {
 	return updateTask(runID, previous.ID, func(task *runs.Task) error {
 		if sameSnapshot(task, previous) {
 			switch task.State {
-			case "reserved", "active", "blocked", "uncertain":
+			case "uncertain":
+				if task.Blocker != "" {
+					return nil
+				}
+				fallthrough
+			case "reserved", "active", "blocked":
 				task.State = "uncertain"
 				task.Blocker = "launch has no verifiable terminal identity for " + workerName(runID, task.ID) + ". Locate the worker or use a separate worktree for a replacement"
 			}
