@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/curedbylethe/koryphos/internal/runs"
@@ -155,56 +154,36 @@ func submittedAttempt(task *runs.Task, dispatch string) int {
 	}
 }
 
-// matchCodexBriefs returns the attempt that a Codex answer belongs to, or 0. The
-// input holds the user messages of the session in order, so the answer belongs to
-// the last brief in it. When several attempts share that brief, each occurrence
-// counts for one of them. When the first brief is absent, the harness compacted
-// the history. Then the oldest of them that still waits for its answer gets it.
+// matchCodexBriefs returns the newest attempt whose brief the session has
+// received, or 0. The input holds the user messages of the session, without the
+// oldest ones after a compaction. The briefs of a task are never identical.
 func matchCodexBriefs(task *runs.Task, last int, input []string) (int, error) {
-	if last < 1 {
-		return 0, nil
-	}
-	briefs := make([]string, last+1)
-	lost := 0
-	var readErr error
-	for attempt := 1; attempt <= last; attempt++ {
-		path := task.Attempts[attempt].Brief
-		if attempt == task.Attempt {
-			path = task.Brief
-		}
-		brief, err := os.ReadFile(path)
-		if err != nil {
-			lost = attempt
-			readErr = errors.Join(readErr, fmt.Errorf("read brief for attempt %d: %w", attempt, err))
-			continue
-		}
-		briefs[attempt] = strings.TrimSpace(string(brief))
-	}
-	received := make(map[string]int, len(input))
-	current := ""
+	received := make(map[string]bool, len(input))
 	for _, message := range input {
-		message = strings.TrimSpace(message)
-		if message != "" && slices.Contains(briefs, message) {
-			current = message
-			received[message]++
+		received[strings.TrimSpace(message)] = true
+	}
+	for attempt := last; attempt > 0; attempt-- {
+		brief, err := attemptBrief(task, attempt)
+		if err != nil {
+			return 0, err // The answer may belong to this lost brief.
+		}
+		if received[brief] {
+			return attempt, nil
 		}
 	}
-	compacted := received[briefs[1]] == 0
-	matched := 0
-	for attempt := 1; attempt <= last && current != ""; attempt++ {
-		if briefs[attempt] != current {
-			continue
-		}
-		matched = attempt
-		received[current]--
-		if compacted && task.Attempts[attempt].Response == nil || !compacted && received[current] == 0 {
-			break
-		}
+	return 0, nil
+}
+
+func attemptBrief(task *runs.Task, attempt int) (string, error) {
+	path := task.Attempts[attempt].Brief
+	if attempt == task.Attempt {
+		path = task.Brief
 	}
-	if matched < lost {
-		return 0, readErr // The answer may belong to a lost brief.
+	brief, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read brief for attempt %d: %w", attempt, err)
 	}
-	return matched, nil
+	return strings.TrimSpace(string(brief)), nil
 }
 
 func turnReceiver(runID, taskID string) ([]string, error) {

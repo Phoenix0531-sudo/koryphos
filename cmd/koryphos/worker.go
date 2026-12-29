@@ -148,6 +148,12 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 	if task.Attempt+1 != next || (task.State != "active" && task.State != "blocked" && task.State != "uncertain") {
 		return nil, errors.New("expected next attempt on a live task")
 	}
+	for attempt := 1; attempt <= task.Attempt; attempt++ {
+		// A lost brief file must not block further work.
+		if earlier, err := attemptBrief(task, attempt); err == nil && earlier == strings.TrimSpace(brief) {
+			return nil, fmt.Errorf("brief is identical to the brief of attempt %d. Use worker wait to check that attempt, or say in the new brief why the work continues", attempt)
+		}
+	}
 	record, err := recordedTerminal(task)
 	if err != nil || record.Dispatch != submitted {
 		if task.State == "uncertain" || task.State == "blocked" {

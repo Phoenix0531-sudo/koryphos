@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -207,7 +209,7 @@ func TestTurnCompletionAndFollowUp(t *testing.T) {
 					t.Fatal("report accepted a turn without an end")
 				}
 			}
-			follow := []string{"worker", "send", "run", "task", "-brief", f.brief, "-next", "2"}
+			follow := []string{"worker", "send", "run", "task", "-brief", nextBrief(t, f.brief, 2), "-next", "2"}
 			code, stdout, stderr := invoke(f.terminal, follow...)
 			if (code == 0) != tc.followUp {
 				t.Fatalf("follow-up = (%d, %q, %q)", code, stdout, stderr)
@@ -387,7 +389,7 @@ func TestWaitRejectsNewAttempt(t *testing.T) {
 	mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
 	parallel := f.terminal
 	f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
-		mustInvoke(t, parallel, "worker", "send", "run", "task", "-brief", f.brief, "-next", "2")
+		mustInvoke(t, parallel, "worker", "send", "run", "task", "-brief", nextBrief(t, f.brief, 2), "-next", "2")
 		return sample{state: "done", seq: "11"}.observe(terminal, pending)
 	}
 	code, _, stderr := invoke(f.terminal, "worker", "wait", "run", "task", "-timeout", "1s")
@@ -477,4 +479,14 @@ func TestDispatchToleratesQueryFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+// nextBrief writes a new instruction, because a follow-up must not repeat a brief.
+func nextBrief(t *testing.T, brief string, attempt int) string {
+	t.Helper()
+	path := brief + "-" + strconv.Itoa(attempt)
+	if err := os.WriteFile(path, []byte("instruction "+strconv.Itoa(attempt)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
